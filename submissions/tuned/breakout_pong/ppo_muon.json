@@ -1,0 +1,18 @@
+{
+  "submission": "ppo:opt=hb:Muon",
+  "name": "ppo(opt=hb:Muon)",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.4637915435846406,
+  "best_hparams": {
+    "opt": "hb:Muon",
+    "lr": 0.004050570716218,
+    "clip_coef": 0.22390043262901216,
+    "entropy_coef": 0.003717317493350428,
+    "gae_lambda": 0.9024930538510769,
+    "vf_coef": 0.7944594169593422
+  },
+  "best_trial_id": 14
+}

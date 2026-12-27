@@ -1,0 +1,20 @@
+{
+  "name": "sticky_breakout",
+  "eval_every": 250000,
+  "eval_episodes": 32,
+  "frame_stack": 4,
+  "num_envs": 256,
+  "seeds": [100, 101, 102],
+  "phases": [
+    {"game": "breakout", "steps": 2500000, "sticky": 0.0},
+    {"game": "breakout", "steps": 2500000, "sticky": 0.25},
+    {"game": "breakout", "steps": 2500000, "sticky": 0.5},
+    {"game": "breakout", "steps": 2500000, "sticky": 0.0}
+  ],
+  "eval_games": [
+    {"game": "breakout", "sticky": 0.0},
+    {"game": "breakout", "sticky": 0.1},
+    {"game": "breakout", "sticky": 0.25},
+    {"game": "breakout", "sticky": 0.5}
+  ]
+}

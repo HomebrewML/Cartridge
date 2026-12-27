@@ -1,0 +1,16 @@
+{
+  "submission": "sac",
+  "name": "sac",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.8704668189781634,
+  "best_hparams": {
+    "lr": 0.0004870373671353843,
+    "tau": 0.004202968370269447,
+    "target_entropy_ratio": 0.4091895896670932,
+    "grad_steps": 4
+  },
+  "best_trial_id": 14
+}

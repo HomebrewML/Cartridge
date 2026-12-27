@@ -1,0 +1,17 @@
+{
+  "name": "delayed_breakout",
+  "eval_every": 250000,
+  "eval_episodes": 32,
+  "frame_stack": 4,
+  "num_envs": 256,
+  "seeds": [100, 101, 102],
+  "phases": [
+    {"game": "breakout", "steps": 2500000, "reward_mode": "episodic"},
+    {"game": "breakout", "steps": 2500000, "reward_mode": "dense"},
+    {"game": "breakout", "steps": 2500000, "reward_mode": "episodic"},
+    {"game": "breakout", "steps": 2500000, "reward_mode": "dense"}
+  ],
+  "eval_games": [
+    {"game": "breakout"}
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "submission": "ppo:opt=hb:LaProp",
+  "name": "ppo(opt=hb:LaProp)",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.6655402057590993,
+  "best_hparams": {
+    "opt": "hb:LaProp",
+    "lr": 0.0003630777655530343,
+    "clip_coef": 0.23903701315706433,
+    "entropy_coef": 0.00708826129135924,
+    "gae_lambda": 0.9378942852005381,
+    "vf_coef": 0.6892499588527373
+  },
+  "best_trial_id": 8
+}

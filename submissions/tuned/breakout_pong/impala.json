@@ -1,0 +1,17 @@
+{
+  "submission": "impala",
+  "name": "impala",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.14260219066698138,
+  "best_hparams": {
+    "lr": 0.0003111677732932788,
+    "entropy_coef": 0.007142051772847214,
+    "vf_coef": 0.8812495321035385,
+    "rho_bar": 0.641086114535845,
+    "rollout_steps": 35
+  },
+  "best_trial_id": 3
+}

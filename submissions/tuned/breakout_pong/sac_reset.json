@@ -1,0 +1,17 @@
+{
+  "submission": "sac_reset",
+  "name": "sac_reset",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.35070498628235536,
+  "best_hparams": {
+    "lr": 0.0002000000000000002,
+    "tau": 0.010000000000000004,
+    "target_entropy_ratio": 0.44999999999999996,
+    "grad_steps": 2,
+    "reset_interval": 10000
+  },
+  "best_trial_id": 0
+}

@@ -1,0 +1,17 @@
+{
+  "submission": "ppo_gru",
+  "name": "ppo_gru",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.48497394178800435,
+  "best_hparams": {
+    "lr": 0.0002270510213813171,
+    "clip_coef": 0.20247950931877307,
+    "entropy_coef": 0.004607684418123376,
+    "gae_lambda": 0.9157413948280662,
+    "vf_coef": 0.6136533721353321
+  },
+  "best_trial_id": 13
+}

@@ -1,0 +1,17 @@
+{
+  "submission": "ppo_redo",
+  "name": "ppo_redo",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.588636763256271,
+  "best_hparams": {
+    "lr": 0.0007889546327413359,
+    "clip_coef": 0.28549245475097385,
+    "entropy_coef": 0.002000000000000001,
+    "redo_tau": 0.025879623215799435,
+    "redo_interval": 12
+  },
+  "best_trial_id": 12
+}

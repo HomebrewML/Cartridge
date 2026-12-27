@@ -1,0 +1,16 @@
+{
+  "submission": "dqn",
+  "name": "dqn",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.7539130623849737,
+  "best_hparams": {
+    "lr": 0.0008,
+    "tau": 0.05,
+    "eps_end": 0.010000000000000004,
+    "grad_steps": 3
+  },
+  "best_trial_id": 8
+}

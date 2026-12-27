@@ -1,0 +1,18 @@
+{
+  "submission": "ppo:opt=sgdm",
+  "name": "ppo(opt=sgdm)",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.3965232889805699,
+  "best_hparams": {
+    "opt": "sgdm",
+    "lr": 0.08402420845040877,
+    "clip_coef": 0.17715311432959863,
+    "entropy_coef": 0.011977263340141405,
+    "gae_lambda": 0.9135626667814173,
+    "vf_coef": 0.6658943444491338
+  },
+  "best_trial_id": 9
+}

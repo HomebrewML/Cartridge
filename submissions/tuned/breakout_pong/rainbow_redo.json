@@ -1,0 +1,19 @@
+{
+  "submission": "rainbow_redo",
+  "name": "rainbow_redo",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.5455980184233817,
+  "best_hparams": {
+    "lr": 0.0009913839792001376,
+    "tau": 0.0066745855422795505,
+    "eps_end": 0.012452209209858957,
+    "grad_steps": 2,
+    "n_step": 2,
+    "redo_tau": 0.01500731045946376,
+    "redo_interval": 426
+  },
+  "best_trial_id": 5
+}

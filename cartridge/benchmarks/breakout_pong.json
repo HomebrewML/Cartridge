@@ -1,0 +1,11 @@
+{
+  "name": "breakout_pong",
+  "games": ["breakout", "pong"],
+  "rounds": 2,
+  "steps": 2500000,
+  "eval_games": ["breakout", "pong"],
+  "eval_every": 250000,
+  "eval_episodes": 32,
+  "num_envs": 256,
+  "seeds": [100, 101, 102]
+}

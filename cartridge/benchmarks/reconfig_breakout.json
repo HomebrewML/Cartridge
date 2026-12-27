@@ -1,0 +1,18 @@
+{
+  "name": "reconfig_breakout",
+  "phases": [
+    {"game": "breakout", "steps": 2500000},
+    {"game": "breakout", "steps": 2500000, "variant_id": 1, "speed_scale": 1.25},
+    {"game": "breakout", "steps": 2500000, "obs_mode": "partial"},
+    {"game": "breakout", "steps": 2500000}
+  ],
+  "eval_games": [
+    {"game": "breakout"},
+    {"game": "breakout", "variant_id": 1, "speed_scale": 1.25},
+    {"game": "breakout", "obs_mode": "partial"}
+  ],
+  "eval_every": 250000,
+  "eval_episodes": 32,
+  "num_envs": 256,
+  "seeds": [100, 101, 102]
+}

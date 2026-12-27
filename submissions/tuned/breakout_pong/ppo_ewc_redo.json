@@ -1,0 +1,19 @@
+{
+  "submission": "ppo_ewc_redo",
+  "name": "ppo_ewc_redo",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.6708586650094819,
+  "best_hparams": {
+    "lr": 0.0007083076940854136,
+    "clip_coef": 0.2904031251250455,
+    "entropy_coef": 0.00753402197482359,
+    "ewc_coef": 0.9838782559472113,
+    "ewc_interval": 28,
+    "redo_tau": 0.04327660866484649,
+    "redo_interval": 60
+  },
+  "best_trial_id": 15
+}

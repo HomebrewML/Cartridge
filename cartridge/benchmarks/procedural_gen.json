@@ -1,0 +1,20 @@
+{
+  "name": "procedural_gen",
+  "eval_every": 250000,
+  "eval_episodes": 32,
+  "frame_stack": 4,
+  "num_envs": 256,
+  "seeds": [100, 101, 102],
+  "phases": [
+    {"game": "berzerk", "steps": 2500000, "seed_pool_size": 8, "sticky": 0.0, "label": "berzerk:pool8"},
+    {"game": "kangaroo", "steps": 2500000, "seed_pool_size": 8, "sticky": 0.0, "label": "kangaroo:pool8"},
+    {"game": "berzerk", "steps": 2500000, "seed_pool_size": 8, "sticky": 0.0, "label": "berzerk:pool8"},
+    {"game": "kangaroo", "steps": 2500000, "seed_pool_size": 8, "sticky": 0.0, "label": "kangaroo:pool8"}
+  ],
+  "eval_games": [
+    {"game": "berzerk", "steps": 2500000, "seed_pool_size": 8, "sticky": 0.0, "label": "berzerk:pool8"},
+    {"game": "berzerk", "steps": 2500000, "seed_pool_size": 0, "sticky": 0.0, "label": "berzerk"},
+    {"game": "kangaroo", "steps": 2500000, "seed_pool_size": 8, "sticky": 0.0, "label": "kangaroo:pool8"},
+    {"game": "kangaroo", "steps": 2500000, "seed_pool_size": 0, "sticky": 0.0, "label": "kangaroo"}
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "submission": "ppo",
+  "name": "ppo",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.7137120189578795,
+  "best_hparams": {
+    "lr": 0.00043946510103115485,
+    "clip_coef": 0.25038932531905445,
+    "entropy_coef": 0.004188984249065932,
+    "gae_lambda": 0.9369989338734355,
+    "vf_coef": 0.6666899483070506
+  },
+  "best_trial_id": 11
+}

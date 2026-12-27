@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=77.0", "numpy>=1.26"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cartridge-rl"
+version = "1.0.0"
+description = "Pure-C11 visual continual Atari RL evaluation harness — boundary-free streams, continuous evaluation, behavioral canaries, and standalone submissions"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "Apache-2.0"
+keywords = [
+    "reinforcement-learning",
+    "continual-learning",
+    "atari",
+    "benchmark",
+    "visual-rl",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=2.0",
+    "gymnasium>=0.29",
+    "matplotlib>=3.9",
+    "pillow>=11.0",
+]
+
+[project.optional-dependencies]
+submissions = [
+    "torch>=2.6,<3.0",
+    "heavyball>=1.0",
+]
+hpo = [
+    "torch>=2.6,<3.0",
+    "scipy>=1.14",
+    "scikit-learn>=1.5",
+    "optuna>=4.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.urls]
+Homepage = "https://github.com/HomebrewML/Cartridge"
+Repository = "https://github.com/HomebrewML/Cartridge"
+Issues = "https://github.com/HomebrewML/Cartridge/issues"
+
+[project.scripts]
+cartridge = "cartridge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cartridge*"]
+
+[tool.setuptools.package-data]
+cartridge = ["benchmarks/*.json"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+extend-select = ["I", "W"]
+ignore = ["E741"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

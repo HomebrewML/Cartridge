@@ -1,0 +1,18 @@
+{
+  "submission": "ppo_shrink_perturb",
+  "name": "ppo_shrink_perturb",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.4709750906836242,
+  "best_hparams": {
+    "lr": 0.0003398962933498045,
+    "clip_coef": 0.2718329247439759,
+    "entropy_coef": 0.011178752008023443,
+    "sp_shrink": 0.9671888240473037,
+    "sp_perturb": 0.0337537402460691,
+    "sp_interval": 37
+  },
+  "best_trial_id": 11
+}

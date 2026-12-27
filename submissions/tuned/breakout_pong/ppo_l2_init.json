@@ -1,0 +1,17 @@
+{
+  "submission": "ppo_l2_init",
+  "name": "ppo_l2_init",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.44333241049474603,
+  "best_hparams": {
+    "lr": 0.0005125483308838013,
+    "clip_coef": 0.287180574215001,
+    "entropy_coef": 0.00502331848259757,
+    "vf_coef": 0.7623200967067956,
+    "l2_init_coef": 0.00014511307881367273
+  },
+  "best_trial_id": 10
+}

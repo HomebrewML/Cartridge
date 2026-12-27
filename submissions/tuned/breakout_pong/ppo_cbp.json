@@ -1,0 +1,17 @@
+{
+  "submission": "ppo_cbp",
+  "name": "ppo_cbp",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.7274200023403712,
+  "best_hparams": {
+    "lr": 0.00034641016151377573,
+    "clip_coef": 0.2,
+    "entropy_coef": 0.010000000000000004,
+    "cbp_rate": 0.0014142135623730957,
+    "cbp_maturity": 35
+  },
+  "best_trial_id": 0
+}

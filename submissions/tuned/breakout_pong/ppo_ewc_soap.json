@@ -1,0 +1,19 @@
+{
+  "submission": "ppo_ewc:opt=hb:SOAP",
+  "name": "ppo_ewc(opt=hb:SOAP)",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.41417178958849654,
+  "best_hparams": {
+    "opt": "hb:SOAP",
+    "lr": 0.00034205908542936034,
+    "clip_coef": 0.2642444372177124,
+    "entropy_coef": 0.009272294209495841,
+    "ewc_coef": 7.1165067163950875,
+    "ewc_interval": 55,
+    "ewc_gamma": 0.961585910320282
+  },
+  "best_trial_id": 2
+}

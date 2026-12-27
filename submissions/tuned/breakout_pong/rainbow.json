@@ -1,0 +1,17 @@
+{
+  "submission": "rainbow",
+  "name": "rainbow",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.5924296163144736,
+  "best_hparams": {
+    "lr": 0.0008,
+    "tau": 0.0062910633581967825,
+    "eps_end": 0.028032119458662207,
+    "grad_steps": 2,
+    "n_step": 2
+  },
+  "best_trial_id": 10
+}

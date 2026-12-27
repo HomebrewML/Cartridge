@@ -1,0 +1,17 @@
+{
+  "submission": "ppo_crelu",
+  "name": "ppo_crelu",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.469496964762279,
+  "best_hparams": {
+    "lr": 0.0011480351585070028,
+    "clip_coef": 0.1607448697090149,
+    "entropy_coef": 0.007592261889900173,
+    "gae_lambda": 0.9404132699966431,
+    "vf_coef": 0.5525611117482185
+  },
+  "best_trial_id": 5
+}

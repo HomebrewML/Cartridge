@@ -1,0 +1,16 @@
+{
+  "submission": "dqn_reservoir",
+  "name": "dqn_reservoir",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.8412964364858426,
+  "best_hparams": {
+    "lr": 0.0003670541034749542,
+    "tau": 0.004639823295330834,
+    "eps_end": 0.043084858066144024,
+    "grad_steps": 4
+  },
+  "best_trial_id": 10
+}

@@ -1,0 +1,11 @@
+{
+  "name": "atari_4g",
+  "games": ["breakout", "pong", "space_invaders", "ms_pacman"],
+  "rounds": 2,
+  "steps": 2500000,
+  "eval_games": ["breakout", "pong", "space_invaders", "ms_pacman"],
+  "eval_every": 500000,
+  "eval_episodes": 32,
+  "num_envs": 256,
+  "seeds": [100, 101, 102]
+}

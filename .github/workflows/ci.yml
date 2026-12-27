@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build sdist & wheel and verify clean core sdist install (zero torch)
+        run: |
+          python -m pip install --upgrade pip setuptools wheel build twine numpy
+          python -m build --no-isolation --sdist --wheel
+          twine check dist/*
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q csrc/atari_c.h
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q csrc/render_rgb.h
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/breakout_pong.json
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/procedural_gen.json
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/sticky_breakout.json
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/delayed_breakout.json
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/atari_17g.json
+          python -m venv /tmp/core_venv
+          /tmp/core_venv/bin/pip install dist/cartridge_rl-*.tar.gz
+          (cd /tmp && \
+            /tmp/core_venv/bin/cartridge doctor && \
+            /tmp/core_venv/bin/cartridge render --game breakout --out /tmp/ci_smoke.gif --steps 8 --scale 2 && \
+            /tmp/core_venv/bin/cartridge run random --games breakout --steps 16 --eval-every 16 --eval-episodes 1 --num-envs 2 --seeds 100 --out-dir /tmp/ci_run && \
+            /tmp/core_venv/bin/python -c "import sys; from cartridge import Schedule, list_benchmarks; assert 'torch' not in sys.modules; assert len(list_benchmarks()) == 8; assert len(Schedule.load('breakout_pong').phases) == 4; assert len(Schedule.load('atari_17g').phases) == 17")
+      - name: Install submission and dev dependencies
+        run: |
+          pip install "torch>=2.6,<3.0" --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-build-isolation -e ".[submissions,dev]"
+      - name: Architectural gates (zero-except & torch-free core)
+        run: |
+          (! grep -rn "except " cartridge/ submissions/ scripts/ setup.py --exclude-dir=__pycache__)
+          (! grep -rn "import torch" cartridge/ --exclude-dir=__pycache__)
+      - name: Lint
+        run: ruff check cartridge/ submissions/ scripts/ tests/ setup.py
+      - name: Test
+        run: pytest -q

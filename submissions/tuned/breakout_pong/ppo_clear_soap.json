@@ -1,0 +1,18 @@
+{
+  "submission": "ppo_clear:opt=hb:SOAP",
+  "name": "ppo_clear(opt=hb:SOAP)",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.24770111008208162,
+  "best_hparams": {
+    "opt": "hb:SOAP",
+    "lr": 0.000369488283539466,
+    "clip_coef": 0.3,
+    "entropy_coef": 0.013240074264488174,
+    "kl_coef": 0.05000000000000001,
+    "val_distill_coef": 0.4649375043086625
+  },
+  "best_trial_id": 13
+}

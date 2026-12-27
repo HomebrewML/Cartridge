@@ -1,0 +1,18 @@
+{
+  "submission": "rainbow_clear",
+  "name": "rainbow_clear",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 0.25,
+  "n_trials": 16,
+  "best_score": 0.969065870963679,
+  "best_hparams": {
+    "lr": 0.001,
+    "tau": 0.05,
+    "eps_end": 0.011348314950138915,
+    "grad_steps": 3,
+    "n_step": 1,
+    "kl_coef": 0.02
+  },
+  "best_trial_id": 12
+}
