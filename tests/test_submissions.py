@@ -262,7 +262,7 @@ def test_unified_diagnostics_cpu_tensor_and_cap_parity() -> None:
     obs_u8 = rng.integers(0, 256, size=(80, 12, 64, 64), dtype=np.uint8)
     obs_nchw_f = torch.from_numpy(obs_u8).float().div_(255.0)
     obs_nhwc_f = obs_nchw_f.permute(0, 2, 3, 1).contiguous()
-    for name in ("ppo", "sac", "rainbow"):
+    for name in ("ppo", "sac", "rainbow", "compute_dqn"):
         loaded = load_submission(name)
         spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=8, total_steps=64, seed=5, device="cpu")
         hp = {"hidden_size": 32}
@@ -370,3 +370,199 @@ def test_compute_dqn_options_isolation_and_telemetry() -> None:
     assert diag["updates"] >= 1.0
     assert diag["eval_p_len_4"] == pytest.approx(1.0)
     assert diag["eval_mean_option_len"] > 1.0
+
+
+@pytest.mark.parametrize("sub_name", ["rainbow", "rainbow_redo", "dqn", "sac", "sac_reset"])
+def test_recency_stratified_fifo_and_validation(sub_name: str) -> None:
+    obs = np.zeros((32, 12, 64, 64), dtype=np.uint8)
+    rew = np.zeros(32, dtype=np.float32)
+    dones = np.zeros(32, dtype=np.int32)
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=32, total_steps=1024, seed=11, device="cpu")
+    loaded = load_submission(sub_name)
+
+    def _mean_sample_age(mode: str, recent_frac: float) -> float:
+        ag = loaded.cls(
+            spec,
+            hidden_size=16,
+            buffer_size=512,
+            batch_size=32,
+            learning_starts=10_000,
+            replay_mode=mode,
+            recent_frac=recent_frac,
+            recent_window=64,
+        )
+        for _ in range(20):
+            ag.act(obs, rew, dones, eval_mode=False)
+        ages = []
+        rng = np.random.default_rng(123)
+        for _ in range(20):
+            ag.buf.sample(128, rng, ag.device, recent_frac=ag.recent_frac, recent_window=ag.recent_window)
+            ages.append(ag.buf.last_sample_age)
+        return float(np.mean(ages))
+
+    uni_age = _mean_sample_age("fifo", 0.0)
+    rec_age = _mean_sample_age("recency", 0.5)
+    assert rec_age < uni_age * 0.7
+
+    for bad_wm in (0.0, -1.0, float("nan"), True):
+        with pytest.raises(ValueError, match="width_mult"):
+            loaded.cls(spec, hidden_size=16, width_mult=bad_wm)
+    for bad_rf in (-0.1, 1.1, float("nan"), True):
+        with pytest.raises(ValueError, match="recent_frac"):
+            loaded.cls(spec, hidden_size=16, replay_mode="recency", recent_frac=bad_rf)
+    for bad_rw in (0, -5, True):
+        with pytest.raises(ValueError, match="recent_window"):
+            loaded.cls(spec, hidden_size=16, replay_mode="recency", recent_window=bad_rw)
+    for bad_rr in (99, True):
+        with pytest.raises(ValueError, match="rr_level"):
+            loaded.cls(spec, hidden_size=16, rr_level=bad_rr)
+    if sub_name in ("sac", "sac_reset"):
+        with pytest.raises(ValueError, match="reservoir"):
+            loaded.cls(spec, hidden_size=16, replay_mode="reservoir", recent_frac=0.5)
+
+
+@pytest.mark.parametrize(
+    "sub_name",
+    ["rainbow", "rainbow_redo", "rainbow_clear", "dqn", "dqn_reservoir", "sac", "sac_reset", "sac_clear", "compute_dqn"],
+)
+def test_width_mult_scaling_and_forward_pass(sub_name: str) -> None:
+    import torch
+
+    loaded = load_submission(sub_name)
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=4, total_steps=64, seed=5, device="cpu")
+    hp: dict[str, object] = {"hidden_size": 16, "buffer_size": 256, "batch_size": 16, "learning_starts": 16, "width_mult": 2.0}
+    if "clear" in sub_name:
+        hp["reservoir_size"] = 256
+    ag = loaded.cls(spec, **hp)
+    dummy = np.zeros((4, 12, 64, 64), dtype=np.uint8)
+    acts = ag.act(dummy, np.zeros(4, dtype=np.float32), np.zeros(4, dtype=np.int32), eval_mode=True)
+    assert acts.shape == (4,) and acts.dtype == np.int32
+
+    if sub_name in ("sac", "sac_reset", "sac_clear"):
+        assert ag.critics.c1.out_channels == 128
+        assert ag.critics.c2.out_channels == 256
+        assert ag.critics.c3.out_channels == 256
+        assert ag.critics.fc_w.shape == (2, 128 * 4 * 4, 32)
+        q1, q2 = ag.critics(torch.zeros((4, 12, 64, 64), dtype=torch.float32))
+        assert q1.shape == (4, 18) and q2.shape == (4, 18)
+        if sub_name == "sac_reset":
+            ag._reset_heads()
+            q1r, q2r = ag.critics(torch.zeros((4, 12, 64, 64), dtype=torch.float32))
+            assert q1r.shape == (4, 18) and q2r.shape == (4, 18)
+    else:
+        assert ag.q_net.fc.in_features == 128 * 4 * 4
+        assert ag.q_net.fc.out_features == 32
+
+
+@pytest.mark.parametrize(
+    "sub_name",
+    ["rainbow", "rainbow_redo", "rainbow_clear", "dqn", "dqn_reservoir", "sac", "sac_reset", "sac_clear"],
+)
+def test_rr_level_estimate_cost_and_learning_starts_clamping(sub_name: str) -> None:
+    loaded = load_submission(sub_name)
+    expected_map = {-2: (4, 1), -1: (2, 1), 0: (1, 1), 1: (1, 2), 2: (1, 4), 3: (1, 8)}
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=4, total_steps=64, seed=2, device="cpu")
+    for lv, (tf, gs) in expected_map.items():
+        hp: dict[str, object] = {"hidden_size": 16, "buffer_size": 256, "batch_size": 16, "learning_starts": 2000, "rr_level": lv}
+        if "clear" in sub_name:
+            hp["reservoir_size"] = 256
+        ag = loaded.cls(spec, **hp)
+        assert (ag.train_freq, ag.grad_steps) == (tf, gs)
+        assert ag.learning_starts <= 256
+    assert (
+        loaded.cls.estimate_cost({"rr_level": -2})
+        < loaded.cls.estimate_cost({"rr_level": 0})
+        < loaded.cls.estimate_cost({"rr_level": 3})
+    )
+
+
+def test_rainbow_21_mechanistic_diagnostics_finite() -> None:
+    expected_keys = {
+        "updates",
+        "buffer_size",
+        "buffer_fill_frac",
+        "effective_rr",
+        "q_mean",
+        "q_std",
+        "q_max",
+        "c51_loss",
+        "td_abs_err",
+        "action_agree",
+        "q_dist_entropy",
+        "q_target_gap",
+        "grad_norm",
+        "sample_age_steps",
+        "buf_active_game_frac",
+        "buf_game_entropy",
+        "buf_num_games",
+        "weight_norm",
+        "conv_dormant_frac",
+        "dormant_frac",
+        "feature_rank",
+    }
+    sched = Schedule.from_games(["breakout"], steps=64, eval_every=32, eval_episodes=1, num_envs=4)
+    tr = run_once(
+        "rainbow",
+        sched,
+        seed=3,
+        hparams={"hidden_size": 16, "buffer_size": 256, "batch_size": 16, "learning_starts": 16, "n_step": 2, "grad_steps": 1},
+        config=RunConfig(device="cpu"),
+    )
+    diag = tr.eval_points[-1].diagnostics
+    assert expected_keys.issubset(diag.keys())
+    assert all(np.isfinite(diag[k]) for k in expected_keys)
+    assert diag["updates"] >= 1.0
+
+
+@pytest.mark.parametrize("sub_name", ["rainbow", "rainbow_redo", "dqn", "sac", "sac_reset"])
+def test_search_space_for_recency_and_rr_level(sub_name: str) -> None:
+    fifo_names = {item["name"] for item in load_submission(sub_name).search_space}
+    assert "recent_frac" not in fifo_names and "grad_steps" in fifo_names
+
+    rec_names = {item["name"] for item in load_submission(f"{sub_name}:replay_mode=recency").search_space}
+    assert "recent_frac" in rec_names and "rr_level" in rec_names and "grad_steps" not in rec_names
+
+    pinned_names = {item["name"] for item in load_submission(f"{sub_name}:replay_mode=recency,recent_frac=0.5").search_space}
+    assert "recent_frac" not in pinned_names and "rr_level" in pinned_names
+
+    rr_names = {item["name"] for item in load_submission(f"{sub_name}:rr_level=2").search_space}
+    assert "rr_level" in rr_names and "grad_steps" not in rr_names
+
+
+def test_json_preset_loading_and_validation(tmp_path: Path) -> None:
+    soap = load_submission(str(ROOT / "submissions" / "tuned" / "breakout_pong" / "ppo_soap.json"))
+    assert soap.hparams["opt"] == "hb:SOAP"
+    assert soap.name == "ppo(opt=hb:SOAP)"
+
+    preset_path = ROOT / "submissions" / "tuned" / "presets" / "rainbow_recency.json"
+    rec = load_submission(str(preset_path))
+    assert rec.name == "rainbow_recency"
+    assert rec.hparams["replay_mode"] == "recency"
+    assert rec.hparams["width_mult"] == 2.0
+    assert rec.hparams["buffer_size"] == 10_000_000
+
+    rec_ov = load_submission(f"{preset_path}:buffer_size=40000000")
+    assert rec_ov.hparams["buffer_size"] == 40_000_000
+    assert rec_ov.hparams["replay_mode"] == "recency"
+
+    minimal = tmp_path / "minimal.json"
+    minimal.write_text(json.dumps({"submission": "ppo:lr=0.0002", "name": "mini", "description": "no hparams key"}), encoding="utf-8")
+    mini = load_submission(str(minimal))
+    assert mini.name == "mini"
+    assert mini.hparams == {"lr": 0.0002}
+
+    with pytest.raises(FileNotFoundError):
+        load_submission(str(tmp_path / "does_not_exist.json"))
+
+    bad_non_dict = tmp_path / "list.json"
+    bad_non_dict.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        load_submission(str(bad_non_dict))
+
+    with pytest.raises(ValueError, match="ClassName"):
+        load_submission(f"{preset_path}:RainbowSubmission")
+
+    nested = tmp_path / "nested.json"
+    nested.write_text(json.dumps({"submission": str(preset_path)}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Nested JSON presets"):
+        load_submission(str(nested))

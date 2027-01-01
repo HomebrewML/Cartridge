@@ -16,6 +16,15 @@ from cartridge.agent import Agent, EnvSpec
 from cartridge.cuda_env import render_fifo_pairs_gpu, replay_states_gpu
 from cartridge.env import STATE_GAME_ID_OFFSET
 
+_RR_MAP: dict[int, tuple[int, int]] = {
+    -2: (4, 1),
+    -1: (2, 1),
+    0: (1, 1),
+    1: (1, 2),
+    2: (1, 4),
+    3: (1, 8),
+}
+
 SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "lr", "low": 5e-5, "high": 8e-4, "log": True, "role": "lr"},
     {"name": "tau", "low": 0.002, "high": 0.05, "log": True, "role": "generic"},
@@ -23,6 +32,19 @@ SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "grad_steps", "low": 1, "high": 3, "log": False, "is_int": True, "role": "generic"},
     {"name": "kl_coef", "low": 0.05, "high": 4.0, "log": True, "role": "generic"},
 ]
+
+
+def search_space_for(hparams: dict[str, object]) -> list[dict[str, object]]:
+    """Return SEARCH_SPACE, swapping `grad_steps` for `rr_level` when `rr_level` is explicitly set."""
+    space = [dict(item) for item in SEARCH_SPACE]
+    if hparams.get("rr_level") is not None:
+        return [
+            {"name": "rr_level", "low": -2, "high": 2, "log": False, "is_int": True, "role": "generic"}
+            if item.get("name") == "grad_steps"
+            else item
+            for item in space
+        ]
+    return space
 
 
 def _ortho(layer: nn.Module, gain: float) -> nn.Module:
@@ -78,20 +100,28 @@ class _CNNHead(nn.Module):
         head_gain: float,
         *,
         use_layernorm: bool = True,
+        width_mult: float = 1.0,
     ) -> None:
         super().__init__()
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        wm = float(width_mult)
+        c1 = max(8, round(32 * wm))
+        c2 = max(8, round(64 * wm))
+        c3 = max(8, round(64 * wm))
+        h_dim = max(16, round(hidden_size * wm))
         self.conv = nn.Sequential(
-            _ortho(nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(in_channels, c1, kernel_size=8, stride=4), math.sqrt(2.0)),
             nn.ReLU(),
-            _ortho(nn.Conv2d(32, 64, kernel_size=4, stride=2), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(c1, c2, kernel_size=4, stride=2), math.sqrt(2.0)),
             nn.ReLU(),
-            _ortho(nn.Conv2d(64, 64, kernel_size=3, stride=1), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(c2, c3, kernel_size=3, stride=1), math.sqrt(2.0)),
             nn.ReLU(),
             nn.Flatten(),
         )
-        self.fc = _ortho(nn.Linear(64 * 4 * 4, hidden_size), math.sqrt(2.0))
-        self.norm: nn.Module = nn.LayerNorm(hidden_size) if use_layernorm else nn.Identity()
-        self.out = _ortho(nn.Linear(hidden_size, num_actions), head_gain)
+        self.fc = _ortho(nn.Linear(c3 * 4 * 4, h_dim), math.sqrt(2.0))
+        self.norm: nn.Module = nn.LayerNorm(h_dim) if use_layernorm else nn.Identity()
+        self.out = _ortho(nn.Linear(h_dim, num_actions), head_gain)
 
     def features(self, x: torch.Tensor) -> torch.Tensor:
         return F.relu(self.norm(self.fc(self.conv(x))))
@@ -111,28 +141,38 @@ class _TwinCNNHead(nn.Module):
         head_gain: float = 1.0,
         *,
         use_layernorm: bool = True,
+        width_mult: float = 1.0,
     ) -> None:
         super().__init__()
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        wm = float(width_mult)
+        c1 = max(8, round(32 * wm))
+        c2 = max(8, round(64 * wm))
+        c3 = max(8, round(64 * wm))
+        h_dim = max(16, round(hidden_size * wm))
+        self._flat_dim = c3 * 4 * 4
+        self.h_dim = h_dim
         self.use_layernorm = bool(use_layernorm)
-        self.c1 = nn.Conv2d(2 * in_channels, 64, kernel_size=8, stride=4, groups=2)
-        self.c2 = nn.Conv2d(64, 128, kernel_size=4, stride=2, groups=2)
-        self.c3 = nn.Conv2d(128, 128, kernel_size=3, stride=1, groups=2)
-        self.fc_w = nn.Parameter(torch.empty(2, 1024, hidden_size))
-        self.fc_b = nn.Parameter(torch.zeros(2, 1, hidden_size))
-        self.ln_w = nn.Parameter(torch.ones(2, 1, hidden_size)) if self.use_layernorm else None
-        self.ln_b = nn.Parameter(torch.zeros(2, 1, hidden_size)) if self.use_layernorm else None
-        self.out_w = nn.Parameter(torch.empty(2, hidden_size, num_actions))
+        self.c1 = nn.Conv2d(2 * in_channels, 2 * c1, kernel_size=8, stride=4, groups=2)
+        self.c2 = nn.Conv2d(2 * c1, 2 * c2, kernel_size=4, stride=2, groups=2)
+        self.c3 = nn.Conv2d(2 * c2, 2 * c3, kernel_size=3, stride=1, groups=2)
+        self.fc_w = nn.Parameter(torch.empty(2, self._flat_dim, h_dim))
+        self.fc_b = nn.Parameter(torch.zeros(2, 1, h_dim))
+        self.ln_w = nn.Parameter(torch.ones(2, 1, h_dim)) if self.use_layernorm else None
+        self.ln_b = nn.Parameter(torch.zeros(2, 1, h_dim)) if self.use_layernorm else None
+        self.out_w = nn.Parameter(torch.empty(2, h_dim, num_actions))
         self.out_b = nn.Parameter(torch.zeros(2, 1, num_actions))
 
         with torch.no_grad():
             for i in range(2):
-                ref = _CNNHead(in_channels, num_actions, hidden_size, head_gain, use_layernorm=use_layernorm)
-                self.c1.weight[i * 32 : (i + 1) * 32].copy_(ref.conv[0].weight)  # type: ignore[arg-type]
-                self.c1.bias[i * 32 : (i + 1) * 32].copy_(ref.conv[0].bias)  # type: ignore[union-attr]
-                self.c2.weight[i * 64 : (i + 1) * 64].copy_(ref.conv[2].weight)  # type: ignore[arg-type]
-                self.c2.bias[i * 64 : (i + 1) * 64].copy_(ref.conv[2].bias)  # type: ignore[union-attr]
-                self.c3.weight[i * 64 : (i + 1) * 64].copy_(ref.conv[4].weight)  # type: ignore[arg-type]
-                self.c3.bias[i * 64 : (i + 1) * 64].copy_(ref.conv[4].bias)  # type: ignore[union-attr]
+                ref = _CNNHead(in_channels, num_actions, hidden_size, head_gain, use_layernorm=use_layernorm, width_mult=wm)
+                self.c1.weight[i * c1 : (i + 1) * c1].copy_(ref.conv[0].weight)  # type: ignore[arg-type]
+                self.c1.bias[i * c1 : (i + 1) * c1].copy_(ref.conv[0].bias)  # type: ignore[union-attr]
+                self.c2.weight[i * c2 : (i + 1) * c2].copy_(ref.conv[2].weight)  # type: ignore[arg-type]
+                self.c2.bias[i * c2 : (i + 1) * c2].copy_(ref.conv[2].bias)  # type: ignore[union-attr]
+                self.c3.weight[i * c3 : (i + 1) * c3].copy_(ref.conv[4].weight)  # type: ignore[arg-type]
+                self.c3.bias[i * c3 : (i + 1) * c3].copy_(ref.conv[4].bias)  # type: ignore[union-attr]
                 self.fc_w[i].copy_(ref.fc.weight.t())
                 self.fc_b[i, 0].copy_(ref.fc.bias)
                 self.out_w[i].copy_(ref.out.weight.t())
@@ -142,7 +182,7 @@ class _TwinCNNHead(nn.Module):
         b = int(x.shape[0])
         x2 = torch.cat((x, x), dim=1)
         y = F.relu(self.c3(F.relu(self.c2(F.relu(self.c1(x2))))))
-        flat = y.contiguous().reshape(b, 2, 64 * 4 * 4).permute(1, 0, 2).contiguous()
+        flat = y.contiguous().reshape(b, 2, self._flat_dim).permute(1, 0, 2).contiguous()
         z = torch.bmm(flat, self.fc_w) + self.fc_b
         if self.use_layernorm and self.ln_w is not None and self.ln_b is not None:
             zf = z.float()
@@ -484,6 +524,28 @@ class SACCLEARSubmission(Agent):
 
     cost_weight: float = 3.5
 
+    @classmethod
+    def estimate_cost(cls, hparams: dict[str, Any] | None = None) -> float:
+        hp = hparams or {}
+        opt = str(hp.get("opt", "")).strip().lower()
+        opt_mul = 1.4 if opt.startswith("hb:") else 1.0
+        if hp.get("rr_level") is not None:
+            tf, gs = _RR_MAP.get(int(hp["rr_level"]), (1, 2))
+        else:
+            tf = max(1, int(hp.get("train_freq", 1)))
+            gs = max(1, int(hp.get("grad_steps", 2)))
+        rr = float(gs) / float(tf)
+        return (2.0 + 0.75 * rr) * opt_mul
+
+    @classmethod
+    def estimate_vram_gb(cls, hparams: dict[str, Any] | None = None) -> float:
+        hp = hparams or {}
+        buf = max(0, int(hp.get("buffer_size", 50_000)))
+        res = max(0, int(hp.get("reservoir_size", 50_000)))
+        wm = float(hp.get("width_mult", 1.0))
+        bs = int(hp.get("batch_size", 256))
+        return 1.8 + (0.8 if wm > 1.5 else 0.0) + (0.5 if bs >= 512 else 0.0) + float(buf + res) * 750.0 / float(1024**3)
+
     def __init__(
         self,
         spec: EnvSpec,
@@ -497,6 +559,7 @@ class SACCLEARSubmission(Agent):
         learning_starts: int = 2_000,
         train_freq: int = 1,
         grad_steps: int = 2,
+        rr_level: int | None = None,
         tau: float = 0.005,
         target_entropy_ratio: float = 0.45,
         kl_coef: float = 0.5,
@@ -504,18 +567,20 @@ class SACCLEARSubmission(Agent):
         weight_decay: float = 0.0,
         use_layernorm: bool = True,
         opt: str = "adamw",
+        width_mult: float = 1.0,
     ) -> None:
         self.spec = spec
         self.device = torch.device(spec.device)
         self._is_cuda = self.device.type == "cuda"
-        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
-        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
-        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         if self._is_cuda:
+            torch.cuda.set_device(self.device)
             torch.backends.cudnn.benchmark = True
             torch.set_float32_matmul_precision("high")
         else:
             torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
+        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
+        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         torch.manual_seed(spec.seed)
         self._rng = np.random.default_rng(spec.seed)
 
@@ -524,23 +589,35 @@ class SACCLEARSubmission(Agent):
         self.reservoir_cap = int(reservoir_size)
         self.batch_size = max(16, int(batch_size))
         self.half = max(8, self.batch_size // 2)
-        self.learning_starts = max(self.batch_size, int(learning_starts))
-        self.train_freq = max(1, int(train_freq))
-        self.grad_steps = max(1, int(grad_steps))
+        self.learning_starts = min(self.buffer_cap, max(self.batch_size, int(learning_starts)))
+        if rr_level is not None:
+            if isinstance(rr_level, bool) or int(rr_level) not in _RR_MAP:
+                raise ValueError(f"Unknown rr_level={rr_level!r}; expected one of {sorted(_RR_MAP)}")
+            lv = int(rr_level)
+            self.train_freq, self.grad_steps = _RR_MAP[lv]
+            self.rr_level: int | None = lv
+        else:
+            self.train_freq = max(1, int(train_freq))
+            self.grad_steps = max(1, int(grad_steps))
+            self.rr_level = None
+        self.effective_rr = float(self.grad_steps) / float(self.train_freq)
         self.tau = float(tau)
         self.kl_coef = float(kl_coef)
         self.max_grad_norm = float(max_grad_norm)
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        self.width_mult = float(width_mult)
 
         c_in = int(spec.obs_shape[0])
         h = int(hidden_size)
         ln = bool(use_layernorm)
-        self.actor = _CNNHead(c_in, spec.num_actions, h, 0.01, use_layernorm=ln).to(
+        self.actor = _CNNHead(c_in, spec.num_actions, h, 0.01, use_layernorm=ln, width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
-        self.critics = _TwinCNNHead(c_in, spec.num_actions, h, 1.0, use_layernorm=ln).to(
+        self.critics = _TwinCNNHead(c_in, spec.num_actions, h, 1.0, use_layernorm=ln, width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
-        self.targets = _TwinCNNHead(c_in, spec.num_actions, h, 1.0, use_layernorm=ln).to(
+        self.targets = _TwinCNNHead(c_in, spec.num_actions, h, 1.0, use_layernorm=ln, width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
         self.targets.load_state_dict(self.critics.state_dict())

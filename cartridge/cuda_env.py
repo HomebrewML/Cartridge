@@ -51,6 +51,17 @@ def has_cuda_engine() -> bool:
     return int(mod.cuda_device_count()) > 0
 
 
+def cuda_device_total_memory_gb(device_id: int = 0) -> float:
+    """Return total global memory in GiB for `device_id` without creating a CUDA context (0.0 if unavailable)."""
+    mod = load_cuda_module()
+    if mod is None:
+        return 0.0
+    idx = int(device_id)
+    if idx < 0 or idx >= int(mod.cuda_device_count()):
+        return 0.0
+    return float(mod.cuda_device_total_memory(idx)) / float(1024**3)
+
+
 def parse_cuda_device_id(device: str | int) -> int:
     """Parse `'cuda'`, `'cuda:0'`, or non-negative `int` into a CUDA device index."""
     if isinstance(device, bool):

@@ -1071,6 +1071,18 @@ static PyObject* py_device_supports_bf16(PyObject* self, PyObject* args) {
     return PyBool_FromLong(err == cudaSuccess && major >= 8);
 }
 
+static PyObject* py_cuda_device_total_memory(PyObject* self, PyObject* args) {
+    int device_id = 0;
+    if (!PyArg_ParseTuple(args, "|i", &device_id)) return NULL;
+    cudaDeviceProp prop;
+    cudaError_t err = cudaGetDeviceProperties(&prop, device_id);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return PyLong_FromUnsignedLongLong(0ULL);
+    }
+    return PyLong_FromUnsignedLongLong((unsigned long long)prop.totalGlobalMem);
+}
+
 static PyObject* py_vec_init(PyObject* self, PyObject* args, PyObject* kwargs) {
     int num_envs, game_id;
     unsigned long long seed = 0;
@@ -2440,6 +2452,7 @@ static PyObject* py_vec_bench_run(PyObject* self, PyObject* args) {
 static PyMethodDef AtariCudaMethods[] = {
     {"cuda_device_count", py_cuda_device_count, METH_NOARGS, "Return number of visible CUDA devices"},
     {"device_supports_bf16", py_device_supports_bf16, METH_VARARGS, "Return True if CUDA device compute capability >= 8.0"},
+    {"cuda_device_total_memory", py_cuda_device_total_memory, METH_VARARGS, "Return total global memory in bytes for CUDA device_id (0 if unavailable)"},
     {"state_nbytes", py_state_nbytes, METH_NOARGS, "Return sizeof(AtariEnvState)"},
     {"state_game_id_offset", py_state_game_id_offset, METH_NOARGS, "Return offsetof(AtariEnvState, game_id)"},
     {"vec_init", (PyCFunction)(void(*)(void))py_vec_init, METH_VARARGS | METH_KEYWORDS, "Initialize GPU-resident vectorized Atari CUDA engine"},

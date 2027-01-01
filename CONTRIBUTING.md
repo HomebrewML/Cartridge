@@ -2,9 +2,9 @@
 
 Cartridge keeps a strict boundary between the benchmark and the algorithms tested on it:
 
-- **`cartridge/`** is the pure benchmark engine — 17 pure-C11 visual RGB Atari games (`(12, 64, 64)` `uint8`, 18 unified Atari actions), one composable `Phase` + `Schedule` protocol, continuous frozen-policy evaluation, behavioral canaries, and a thin PrismBO HPO adapter. It has zero PyTorch and zero agent code.
+- **`cartridge/`** is the pure benchmark engine — 17 single-source C11 + optional CUDA visual RGB Atari games (`(12, 64, 64)` `uint8`, 18 unified Atari actions), one composable `Phase` + `Schedule` protocol, continuous frozen-policy evaluation, behavioral canaries, a VRAM-aware `JobPool`, and a thin PrismBO HPO adapter. It has zero PyTorch and zero agent code.
 - **`cartridge/benchmarks/`** holds canonical `Schedule` JSON benchmarks.
-- **`submissions/`** holds completely standalone, single-file algorithm submissions (zero shared helper modules between submissions).
+- **`submissions/`** holds 21 completely standalone, single-file algorithm submissions (zero shared helper modules between submissions), plus reusable JSON presets under `submissions/tuned/presets/`.
 
 ## Submitting an Algorithm
 
@@ -38,6 +38,8 @@ class MySubmission(Agent):
 - **Eval isolation**: Never mutate weights, optimizer states, replay buffers, or training counters when `eval_mode=True` (and accept arbitrary batch sizes `obs.shape[0]`).
 - **Strict kwargs**: Declare explicit typed `__init__` parameters (no `**kwargs` swallowing).
 - **Optional checkpoints**: `save(path)` and `load(path)` are optional fail-loud hooks (the base `Agent` raises `NotImplementedError`; callers check `agent_supports_checkpoints(agent)`).
+- **Optional VRAM estimation**: Override `Agent.estimate_vram_gb(cls, hparams)` to advertise peak GiB usage for VRAM-aware First-Fit Decreasing packing in `JobPool` (defaults to `1.5` GiB).
+- **JSON presets**: `load_submission()` resolves `.json` preset files (such as `submissions/tuned/presets/rainbow_recency.json`) with precedence `base_inline < preset < hparams_file < inline < extra_hparams`.
 - **Polymorphic diagnostics**: `diagnostics(sample_obs)` accepts both CPU `np.ndarray` and GPU DLPack / `torch.Tensor` observations (capped consistently at `<= 64` rows).
 
 ## Tuning & Evaluating

@@ -25,6 +25,8 @@ jobs:
           twine check dist/*
           tar -tzf dist/cartridge_rl-*.tar.gz | grep -q csrc/atari_c.h
           tar -tzf dist/cartridge_rl-*.tar.gz | grep -q csrc/render_rgb.h
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q csrc/atari_core.h
+          tar -tzf dist/cartridge_rl-*.tar.gz | grep -q csrc/atari_cuda.cu
           tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/breakout_pong.json
           tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/procedural_gen.json
           tar -tzf dist/cartridge_rl-*.tar.gz | grep -q cartridge/benchmarks/sticky_breakout.json

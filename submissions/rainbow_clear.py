@@ -17,6 +17,15 @@ from cartridge.agent import Agent, EnvSpec
 from cartridge.cuda_env import render_fifo_pairs_gpu, replay_states_gpu
 from cartridge.env import STATE_GAME_ID_OFFSET
 
+_RR_MAP: dict[int, tuple[int, int]] = {
+    -2: (4, 1),
+    -1: (2, 1),
+    0: (1, 1),
+    1: (1, 2),
+    2: (1, 4),
+    3: (1, 8),
+}
+
 SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "lr", "low": 5e-5, "high": 1e-3, "log": True, "role": "lr"},
     {"name": "tau", "low": 0.002, "high": 0.05, "log": True, "role": "generic"},
@@ -25,6 +34,19 @@ SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "n_step", "low": 1, "high": 5, "log": False, "is_int": True, "role": "generic"},
     {"name": "kl_coef", "low": 0.02, "high": 2.0, "log": True, "role": "generic"},
 ]
+
+
+def search_space_for(hparams: dict[str, object]) -> list[dict[str, object]]:
+    """Return SEARCH_SPACE, swapping `grad_steps` for `rr_level` when `rr_level` is explicitly set."""
+    space = [dict(item) for item in SEARCH_SPACE]
+    if hparams.get("rr_level") is not None:
+        return [
+            {"name": "rr_level", "low": -2, "high": 2, "log": False, "is_int": True, "role": "generic"}
+            if item.get("name") == "grad_steps"
+            else item
+            for item in space
+        ]
+    return space
 
 
 def _ortho(layer: nn.Module, gain: float) -> nn.Module:
@@ -67,23 +89,30 @@ def _dlpack_obs(obs_gpu: Any) -> torch.Tensor:
 
 
 class _DistributionalDuelingCNN(nn.Module):
-    def __init__(self, in_channels: int, num_actions: int, hidden_size: int, n_atoms: int) -> None:
+    def __init__(self, in_channels: int, num_actions: int, hidden_size: int, n_atoms: int, width_mult: float = 1.0) -> None:
         super().__init__()
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        wm = float(width_mult)
+        c1 = max(8, round(32 * wm))
+        c2 = max(8, round(64 * wm))
+        c3 = max(8, round(64 * wm))
+        h_dim = max(16, round(hidden_size * wm))
         self.num_actions = int(num_actions)
         self.n_atoms = int(n_atoms)
         self.conv = nn.Sequential(
-            _ortho(nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(in_channels, c1, kernel_size=8, stride=4), math.sqrt(2.0)),
             nn.ReLU(),
-            _ortho(nn.Conv2d(32, 64, kernel_size=4, stride=2), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(c1, c2, kernel_size=4, stride=2), math.sqrt(2.0)),
             nn.ReLU(),
-            _ortho(nn.Conv2d(64, 64, kernel_size=3, stride=1), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(c2, c3, kernel_size=3, stride=1), math.sqrt(2.0)),
             nn.ReLU(),
             nn.Flatten(),
         )
-        self.fc = _ortho(nn.Linear(64 * 4 * 4, hidden_size), math.sqrt(2.0))
-        self.norm = nn.LayerNorm(hidden_size)
-        self.val = _ortho(nn.Linear(hidden_size, self.n_atoms), 1.0)
-        self.adv = _ortho(nn.Linear(hidden_size, self.num_actions * self.n_atoms), 0.01)
+        self.fc = _ortho(nn.Linear(c3 * 4 * 4, h_dim), math.sqrt(2.0))
+        self.norm = nn.LayerNorm(h_dim)
+        self.val = _ortho(nn.Linear(h_dim, self.n_atoms), 1.0)
+        self.adv = _ortho(nn.Linear(h_dim, self.num_actions * self.n_atoms), 0.01)
 
     def features(self, x: torch.Tensor) -> torch.Tensor:
         return F.relu(self.norm(self.fc(self.conv(x))))
@@ -466,6 +495,28 @@ class RainbowCLEARSubmission(Agent):
 
     cost_weight: float = 3.0
 
+    @classmethod
+    def estimate_cost(cls, hparams: dict[str, Any] | None = None) -> float:
+        hp = hparams or {}
+        opt = str(hp.get("opt", "")).strip().lower()
+        opt_mul = 1.4 if opt.startswith("hb:") else 1.0
+        if hp.get("rr_level") is not None:
+            tf, gs = _RR_MAP.get(int(hp["rr_level"]), (1, 2))
+        else:
+            tf = max(1, int(hp.get("train_freq", 1)))
+            gs = max(1, int(hp.get("grad_steps", 2)))
+        rr = float(gs) / float(tf)
+        return (1.5 + 0.75 * rr) * opt_mul
+
+    @classmethod
+    def estimate_vram_gb(cls, hparams: dict[str, Any] | None = None) -> float:
+        hp = hparams or {}
+        buf = max(0, int(hp.get("buffer_size", 50_000)))
+        res = max(0, int(hp.get("reservoir_size", 50_000)))
+        wm = float(hp.get("width_mult", 1.0))
+        bs = int(hp.get("batch_size", 256))
+        return 1.6 + (0.6 if wm > 1.5 else 0.0) + (0.4 if bs >= 512 else 0.0) + float(buf + res) * 750.0 / float(1024**3)
+
     def __init__(
         self,
         spec: EnvSpec,
@@ -483,6 +534,7 @@ class RainbowCLEARSubmission(Agent):
         learning_starts: int = 2_000,
         train_freq: int = 1,
         grad_steps: int = 2,
+        rr_level: int | None = None,
         tau: float = 0.005,
         eps_start: float = 1.0,
         eps_end: float = 0.03,
@@ -493,18 +545,20 @@ class RainbowCLEARSubmission(Agent):
         max_grad_norm: float = 10.0,
         weight_decay: float = 0.0,
         opt: str = "adamw",
+        width_mult: float = 1.0,
     ) -> None:
         self.spec = spec
         self.device = torch.device(spec.device)
         self._is_cuda = self.device.type == "cuda"
-        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
-        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
-        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         if self._is_cuda:
+            torch.cuda.set_device(self.device)
             torch.backends.cudnn.benchmark = True
             torch.set_float32_matmul_precision("high")
         else:
             torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
+        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
+        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         torch.manual_seed(spec.seed)
         self._rng = np.random.default_rng(spec.seed)
 
@@ -520,9 +574,18 @@ class RainbowCLEARSubmission(Agent):
         self.reservoir_cap = int(reservoir_size)
         self.batch_size = max(16, int(batch_size))
         self.half = max(8, self.batch_size // 2)
-        self.learning_starts = max(self.batch_size, int(learning_starts))
-        self.train_freq = max(1, int(train_freq))
-        self.grad_steps = max(1, int(grad_steps))
+        self.learning_starts = min(self.buffer_cap, max(self.batch_size, int(learning_starts)))
+        if rr_level is not None:
+            if isinstance(rr_level, bool) or int(rr_level) not in _RR_MAP:
+                raise ValueError(f"Unknown rr_level={rr_level!r}; expected one of {sorted(_RR_MAP)}")
+            lv = int(rr_level)
+            self.train_freq, self.grad_steps = _RR_MAP[lv]
+            self.rr_level: int | None = lv
+        else:
+            self.train_freq = max(1, int(train_freq))
+            self.grad_steps = max(1, int(grad_steps))
+            self.rr_level = None
+        self.effective_rr = float(self.grad_steps) / float(self.train_freq)
         self.tau = float(tau)
         self.eps_start = float(eps_start)
         self.eps_end = float(eps_end)
@@ -531,12 +594,15 @@ class RainbowCLEARSubmission(Agent):
         self.kl_coef = float(kl_coef)
         self.kl_temp = max(0.05, float(kl_temp))
         self.max_grad_norm = float(max_grad_norm)
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        self.width_mult = float(width_mult)
 
         c_in = int(spec.obs_shape[0])
-        self.q_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(
+        self.q_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms, width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
-        self.target_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(
+        self.target_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms, width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
         self.target_net.load_state_dict(self.q_net.state_dict())

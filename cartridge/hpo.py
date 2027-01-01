@@ -121,6 +121,7 @@ def tune_submission(
 
     total_trials = int(trials)
     max_concurrent = resolve_workers(cfg.workers, cfg.device, min(total_trials, max(1, int(batch_size))))
+    trial_vram = float(loaded.cls.estimate_vram_gb(fixed_hp))
     next_tid = max((int(r["trial_id"]) for r in history), default=-1) + 1
     queued_params: list[dict[str, Any]] = []
     log_mode = "a" if resume else "w"
@@ -130,21 +131,27 @@ def tune_submission(
         log_path.open(log_mode, encoding="utf-8") as fh,
     ):
         while len(history) < total_trials:
-            slots_free = min(max_concurrent - pool.active_count, total_trials - next_tid)
+            slots_free = min(pool.available_slots(trial_vram), total_trials - next_tid)
             if slots_free > 0 and not queued_params:
                 queued_params.extend(dict(p) for p in bo.suggest(n=slots_free))
 
-            while queued_params and pool.active_count < max_concurrent and next_tid < total_trials:
-                params = queued_params.pop(0)
+            while queued_params and next_tid < total_trials:
+                params = queued_params[0]
+                merged_hp = {**fixed_hp, **params}
+                job_vram = float(loaded.cls.estimate_vram_gb(merged_hp))
+                if not pool.can_fit(job_vram):
+                    break
+                queued_params.pop(0)
                 tid = next_tid
                 next_tid += 1
-                merged_hp = {**fixed_hp, **params}
                 tpath = traces_dir / f"trial_{tid:04d}.json"
                 job = {
                     "submission": loaded.spec,
                     "name": f"{loaded.name}_t{tid}",
                     "seed": int(tune_seed),
                     "hparams": merged_hp,
+                    "cost_weight": float(loaded.cls.estimate_cost(merged_hp)),
+                    "vram_gb": job_vram,
                     "schedule": sched_dict,
                     "config": asdict(cfg),
                     "out_path": str(tpath),

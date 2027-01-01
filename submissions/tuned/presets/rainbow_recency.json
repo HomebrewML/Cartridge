@@ -1,0 +1,17 @@
+{
+  "submission": "rainbow:replay_mode=recency",
+  "name": "rainbow_recency",
+  "description": "Wide (2x CNN) 50% recency-stratified large-FIFO Distributional Rainbow (10M buffer, scaling-law defaults).",
+  "hparams": {
+    "replay_mode": "recency",
+    "buffer_size": 10000000,
+    "width_mult": 2.0,
+    "recent_frac": 0.5,
+    "recent_window": 250000,
+    "lr": 0.000587,
+    "tau": 0.032,
+    "eps_end": 0.01,
+    "rr_level": 2,
+    "n_step": 2
+  }
+}

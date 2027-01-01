@@ -209,3 +209,34 @@ def test_cli_flag_guards_resume_mismatch_and_random_checkpoint_error(tmp_path: P
 
     with pytest.raises(NotImplementedError):
         save_rollout_gif("breakout", str(tmp_path / "bad.gif"), submission="random", checkpoint="dummy.pt", steps=4)
+
+
+def test_cli_run_json_preset_with_inline_override(tmp_path: Path) -> None:
+    out_dir = tmp_path / "run_preset"
+    rc = cli_main(
+        [
+            "run",
+            "submissions/tuned/presets/rainbow_recency.json:buffer_size=256,hidden_size=16,batch_size=16,learning_starts=16,rr_level=0",
+            "--games",
+            "breakout",
+            "--steps",
+            "48",
+            "--eval-every",
+            "24",
+            "--eval-episodes",
+            "1",
+            "--num-envs",
+            "4",
+            "--seeds",
+            "100",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    runs = load_results(out_dir)
+    trace = next(iter(runs.values()))[0]
+    assert trace.hparams["replay_mode"] == "recency"
+    assert trace.hparams["width_mult"] == 2.0
+    assert trace.hparams["buffer_size"] == 256
+    assert trace.eval_points[-1].diagnostics["updates"] >= 1.0

@@ -53,6 +53,11 @@ class Agent(ABC):
         opt = str((hparams or {}).get("opt", "")).strip().lower()
         return float(cls.cost_weight) * (1.4 if opt.startswith("hb:") else 1.0)
 
+    @classmethod
+    def estimate_vram_gb(cls, hparams: dict[str, Any] | None = None) -> float:
+        """Return conservative peak GPU memory estimate in GiB for VRAM-aware pool packing."""
+        return 1.5
+
     @abstractmethod
     def __init__(self, spec: EnvSpec, **kwargs: Any) -> None:
         """Initialize policy, optimizer, and internal buffers from `spec` and kwargs."""
@@ -113,12 +118,14 @@ def agent_supports_checkpoints(agent: Agent) -> bool:
 
 
 def load_hparams_json(path: str | Path) -> dict[str, Any]:
-    """Load a JSON hyperparameter dict, unwrapping PrismBO's `best_hparams` object when present."""
+    """Load a JSON hyperparameter dict, unwrapping `best_hparams` or `hparams` when present."""
     loaded = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(loaded, dict):
         raise ValueError(f"Expected JSON object in hparams file {path}, got {type(loaded).__name__}")  # noqa: TRY004
     if "best_hparams" in loaded and isinstance(loaded["best_hparams"], dict):
         return dict(loaded["best_hparams"])
+    if "hparams" in loaded and isinstance(loaded["hparams"], dict):
+        return dict(loaded["hparams"])
     return dict(loaded)
 
 
@@ -243,15 +250,18 @@ class LoadedSubmission:
     search_space: list[dict[str, Any]]
 
 
-def load_submission(
-    spec: str,
-    *,
-    hparams_file: str | Path | None = None,
-    extra_hparams: dict[str, Any] | None = None,
-    name: str | None = None,
-) -> LoadedSubmission:
-    """Load a standalone submission file, short name under `submissions/`, or `module:Class`."""
-    target, class_name, inline_hp = _split_spec(spec)
+def _resolve_search_space(mod: Any, merged: dict[str, Any]) -> list[dict[str, Any]]:
+    space_fn = getattr(mod, "search_space_for", None) if mod is not None else None
+    if callable(space_fn):
+        raw_space = space_fn(dict(merged))
+    else:
+        raw_space = getattr(mod, "SEARCH_SPACE", None) if mod is not None else None
+    return [dict(item) for item in raw_space] if raw_space else []
+
+
+def _load_submission_target(
+    target: str, class_name: str | None
+) -> tuple[Any, str, type[Agent]]:
     path = Path(target)
     mod: Any = None
     if path.is_file():
@@ -270,19 +280,67 @@ def load_submission(
         mod = importlib.import_module(target)
         default_name = class_name or target.rsplit(".", 1)[-1]
         cls = _resolve_agent_class(mod, class_name, target)
-    merged: dict[str, Any] = {}
-    if hparams_file is not None:
-        merged.update(load_hparams_json(hparams_file))
-    merged.update(inline_hp)
-    if extra_hparams:
-        merged.update(extra_hparams)
+    return mod, default_name, cls
 
-    space_fn = getattr(mod, "search_space_for", None) if mod is not None else None
-    if callable(space_fn):
-        raw_space = space_fn(dict(merged))
+
+def load_submission(
+    spec: str,
+    *,
+    hparams_file: str | Path | None = None,
+    extra_hparams: dict[str, Any] | None = None,
+    name: str | None = None,
+) -> LoadedSubmission:
+    """Load a standalone submission file, JSON preset, short name under `submissions/`, or `module:Class`."""
+    target, class_name, inline_hp = _split_spec(spec)
+    path = Path(target)
+    if path.suffix.lower() == ".json":
+        if not path.is_file():
+            raise FileNotFoundError(f"JSON preset file not found: {path}")
+        if class_name is not None:
+            raise ValueError(f"JSON preset '{spec}' cannot specify a ':ClassName' override ({class_name!r})")
+        preset = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(preset, dict):
+            raise ValueError(f"Expected JSON object in preset file {path}, got {type(preset).__name__}")
+        base_spec = preset.get("submission")
+        if not isinstance(base_spec, str) or not base_spec.strip():
+            raise ValueError(f"JSON preset {path} must define a non-empty string 'submission' field")
+        base_target, base_class_name, base_inline_hp = _split_spec(base_spec)
+        if Path(base_target).suffix.lower() == ".json":
+            raise ValueError(f"Nested JSON presets are not allowed: {path} -> {base_spec!r}")
+        mod, _, cls = _load_submission_target(base_target, base_class_name)
+        if "best_hparams" in preset:
+            if not isinstance(preset["best_hparams"], dict):
+                raise ValueError(f"JSON preset {path} field 'best_hparams' must be a JSON object")
+            preset_hp = dict(preset["best_hparams"])
+        elif "hparams" in preset:
+            if not isinstance(preset["hparams"], dict):
+                raise ValueError(f"JSON preset {path} field 'hparams' must be a JSON object")
+            preset_hp = dict(preset["hparams"])
+        else:
+            preset_hp = {}
+        merged: dict[str, Any] = dict(base_inline_hp)
+        merged.update(preset_hp)
+        if hparams_file is not None:
+            merged.update(load_hparams_json(hparams_file))
+        merged.update(inline_hp)
+        if extra_hparams:
+            merged.update(extra_hparams)
+        raw_preset_name = preset.get("name")
+        default_name = (
+            raw_preset_name.strip()
+            if isinstance(raw_preset_name, str) and raw_preset_name.strip()
+            else path.stem
+        )
     else:
-        raw_space = getattr(mod, "SEARCH_SPACE", None) if mod is not None else None
-    search_space = [dict(item) for item in raw_space] if raw_space else []
+        mod, default_name, cls = _load_submission_target(target, class_name)
+        merged = {}
+        if hparams_file is not None:
+            merged.update(load_hparams_json(hparams_file))
+        merged.update(inline_hp)
+        if extra_hparams:
+            merged.update(extra_hparams)
+
+    search_space = _resolve_search_space(mod, merged)
 
     if name:
         eff_name = name

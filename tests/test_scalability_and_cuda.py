@@ -439,6 +439,37 @@ def test_lpt_job_cost_ordering_via_class_cost_weight() -> None:
     assert c_ppo < c_rb
 
 
+def test_vram_estimation_and_job_pool_packing() -> None:
+    import math
+
+    from cartridge.runner import JobPool, estimate_job_vram_gb
+
+    rb_cls = load_submission("rainbow").cls
+    v_small = rb_cls.estimate_vram_gb({"buffer_size": 50_000, "width_mult": 1.0})
+    v_big = rb_cls.estimate_vram_gb({"buffer_size": 40_000_000, "width_mult": 2.0})
+    assert v_big > v_small
+    assert estimate_job_vram_gb({"submission": "rainbow", "vram_gb": 12.5, "hparams": {}}) == pytest.approx(12.5)
+    assert estimate_job_vram_gb({"submission": "rainbow", "hparams": {"buffer_size": 50_000}}) == pytest.approx(v_small)
+    assert Agent.estimate_vram_gb() == pytest.approx(1.5)
+
+    gpu_pool = JobPool(max_workers=4, device="cuda:0", max_vram_gb=20.0)
+    assert gpu_pool.available_slots(8.0) == 2
+    assert gpu_pool.can_fit(26.0)
+    assert gpu_pool.available_slots(26.0) == 1
+
+    gpu_pool._dev_busy["cuda:0"] = 2
+    gpu_pool._dev_vram_used["cuda:0"] = 16.0
+    assert not gpu_pool.can_fit(8.0)
+    assert gpu_pool.can_fit(4.0)
+    assert gpu_pool.available_slots(8.0) == 0
+    assert gpu_pool.available_slots(4.0) == 1
+
+    cpu_pool = JobPool(max_workers=4, device="cpu")
+    assert not math.isfinite(cpu_pool._dev_vram_budget["cpu"])
+    assert cpu_pool.can_fit(100.0)
+    assert cpu_pool.available_slots(100.0) == 4
+
+
 def test_procedural_gen_eval_matches_training_pool_seeds() -> None:
     from cartridge.games import resolve_game_id
     from cartridge.runner import _build_eval_layout, _pool_seed

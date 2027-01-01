@@ -30,7 +30,7 @@ from cartridge.report import (
     plot_diagnostics,
     plot_suite_forest,
 )
-from cartridge.runner import RunConfig, run_benchmark
+from cartridge.runner import RunConfig, _safe_dir_name, run_benchmark
 from cartridge.schedule import Schedule, list_benchmarks
 from cartridge.visual import save_gallery_figure, save_rollout_gif
 
@@ -138,7 +138,7 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         save_checkpoints=False,
         resume=True,
     )
-    out_dir = args.out_dir or f"results/hpo_{sched.name}_{args.submission.split('/')[-1].removesuffix('.py')}"
+    out_dir = args.out_dir or f"results/hpo_{sched.name}_{_safe_dir_name(load_submission(args.submission).name)}"
     res = tune_submission(
         args.submission,
         sched,

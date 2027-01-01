@@ -83,35 +83,39 @@ def _make_opt(
 
 def _effective_rank(feats: torch.Tensor) -> float:
     x = feats.detach().float()
-    if x.ndim != 2 or x.shape[0] < 4:
+    if x.ndim != 2 or x.shape[0] < 2:
         return 0.0
-    x = x - x.mean(dim=0, keepdim=True)
-    s = torch.linalg.svdvals(x)
-    s = s[s > 1e-7]
-    if s.numel() == 0:
-        return 0.0
-    p = s / s.sum()
+    hc = x - x.mean(dim=0, keepdim=True)
+    sv = torch.linalg.svdvals(hc)
+    p = (sv.pow(2) + 1e-12) / (sv.pow(2).sum() + 1e-12)
     return float(torch.exp(-(p * p.log()).sum()).item())
 
 
 class _DuelingOptionCNN(nn.Module):
     """Nature CNN + LayerNorm + Dueling head outputting Q(s, (a, k)) for all A*K options."""
 
-    def __init__(self, in_channels: int, num_options: int, hidden_size: int = 256) -> None:
+    def __init__(self, in_channels: int, num_options: int, hidden_size: int = 256, width_mult: float = 1.0) -> None:
         super().__init__()
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        wm = float(width_mult)
+        c1 = max(8, round(32 * wm))
+        c2 = max(8, round(64 * wm))
+        c3 = max(8, round(64 * wm))
+        h_dim = max(16, round(hidden_size * wm))
         self.conv = nn.Sequential(
-            _ortho(nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(in_channels, c1, kernel_size=8, stride=4), math.sqrt(2.0)),
             nn.ReLU(),
-            _ortho(nn.Conv2d(32, 64, kernel_size=4, stride=2), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(c1, c2, kernel_size=4, stride=2), math.sqrt(2.0)),
             nn.ReLU(),
-            _ortho(nn.Conv2d(64, 64, kernel_size=3, stride=1), math.sqrt(2.0)),
+            _ortho(nn.Conv2d(c2, c3, kernel_size=3, stride=1), math.sqrt(2.0)),
             nn.ReLU(),
             nn.Flatten(),
         )
-        self.fc = _ortho(nn.Linear(64 * 4 * 4, hidden_size), math.sqrt(2.0))
-        self.norm = nn.LayerNorm(hidden_size)
-        self.val = _ortho(nn.Linear(hidden_size, 1), 1.0)
-        self.adv = _ortho(nn.Linear(hidden_size, num_options), 1.0)
+        self.fc = _ortho(nn.Linear(c3 * 4 * 4, h_dim), math.sqrt(2.0))
+        self.norm = nn.LayerNorm(h_dim)
+        self.val = _ortho(nn.Linear(h_dim, 1), 1.0)
+        self.adv = _ortho(nn.Linear(h_dim, num_options), 1.0)
 
     def features(self, x: torch.Tensor) -> torch.Tensor:
         return F.relu(self.norm(self.fc(self.conv(x))))
@@ -340,6 +344,14 @@ class ComputeDQNSubmission(Agent):
 
     cost_weight: float = 2.5
 
+    @classmethod
+    def estimate_vram_gb(cls, hparams: dict[str, Any] | None = None) -> float:
+        hp = hparams or {}
+        ticks = max(64, int(hp.get("state_ring_ticks", 1024)))
+        buf = max(256, int(hp.get("buffer_size", 100_000)))
+        wm = float(hp.get("width_mult", 1.0))
+        return 1.6 + (0.6 if wm > 1.5 else 0.0) + (float(ticks) * 256.0 * 600.0 + float(buf) * 32.0) / float(1024**3)
+
     def __init__(
         self,
         spec: EnvSpec,
@@ -364,21 +376,22 @@ class ComputeDQNSubmission(Agent):
         max_grad_norm: float = 10.0,
         weight_decay: float = 0.0,
         opt: str = "adamw",
+        width_mult: float = 1.0,
     ) -> None:
         self.spec = spec
         self.device = torch.device(spec.device)
         self._is_cuda = self.device.type == "cuda"
+        if self._is_cuda:
+            torch.cuda.set_device(self.device)
+            torch.backends.cudnn.benchmark = True
+            torch.set_float32_matmul_precision("high")
+        else:
+            torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
         self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
         self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
         self._render_fmt = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         # Skip per-tick RGB rendering in AtariCUDAEnv.step(); render ONLY active deciding envs on GPU!
         self.preferred_obs_format = "none" if self._is_cuda else "nhwc_f32"
-
-        if self._is_cuda:
-            torch.backends.cudnn.benchmark = True
-            torch.set_float32_matmul_precision("high")
-        else:
-            torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
         torch.manual_seed(spec.seed)
         np.random.seed(spec.seed & 0xFFFFFFFF)
         self._rng = np.random.default_rng(spec.seed + 37)
@@ -395,7 +408,7 @@ class ComputeDQNSubmission(Agent):
         self.buffer_cap = max(256, int(buffer_size))
         self.state_ring_ticks = max(64, int(state_ring_ticks))
         self.batch_size = max(16, int(batch_size))
-        self.learning_starts = max(self.batch_size, int(learning_starts))
+        self.learning_starts = min(self.buffer_cap, max(self.batch_size, int(learning_starts)))
         self.train_freq = max(1, int(train_freq))
         self.grad_steps = max(1, int(grad_steps))
         self.decisions_per_update = max(0, int(decisions_per_update))
@@ -405,12 +418,15 @@ class ComputeDQNSubmission(Agent):
         self.eps_decay_steps = max(1_000, int(eps_decay_steps))
         self.eval_eps = float(eval_eps)
         self.max_grad_norm = float(max_grad_norm)
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        self.width_mult = float(width_mult)
 
         c_in = int(spec.obs_shape[0])
-        self.q_net = _DuelingOptionCNN(c_in, self.num_options, int(hidden_size)).to(
+        self.q_net = _DuelingOptionCNN(c_in, self.num_options, int(hidden_size), width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
-        self.target = _DuelingOptionCNN(c_in, self.num_options, int(hidden_size)).to(
+        self.target = _DuelingOptionCNN(c_in, self.num_options, int(hidden_size), width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
         self.target.load_state_dict(self.q_net.state_dict())
@@ -970,18 +986,26 @@ class ComputeDQNSubmission(Agent):
         x: torch.Tensor | None = None
         if sample_obs is not None:
             if isinstance(sample_obs, np.ndarray):
-                x = self._to_float(torch.as_tensor(sample_obs[:64], dtype=torch.uint8, device=self.device))
+                if sample_obs.ndim == 4 and int(sample_obs.shape[0]) >= 2:
+                    x = self._to_float(torch.as_tensor(sample_obs[:64], dtype=torch.uint8, device=self.device))
             else:
                 t = sample_obs if isinstance(sample_obs, torch.Tensor) else torch.from_dlpack(sample_obs)
-                x = (t[:64].permute(0, 3, 1, 2) if t.ndim == 4 and t.shape[-1] == self.spec.obs_shape[0] else t[:64]).to(
-                    device=self.device, dtype=self._amp_dtype
-                )
+                if t.ndim == 4 and int(t.shape[0]) >= 2:
+                    t = t[:64]
+                    if int(t.shape[1]) != int(self.spec.obs_shape[0]):
+                        t = t.permute(0, 3, 1, 2)
+                    x = (
+                        self._to_float(t)
+                        if t.dtype == torch.uint8
+                        else t.to(device=self.device, dtype=self._amp_dtype, memory_format=torch.channels_last)
+                    )
         elif self._gpu_ring is not None and self._gpu_diag_buf is not None:
             x = self._gpu_ring.sample_obs_only(64, self._gpu_diag_buf, render_fmt=self._render_fmt, stream=0)
         if x is not None and int(x.shape[0]) >= 2:
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
                 h = self.q_net.features(x).float()
-            out["dormant_frac"] = float((h.abs().mean(dim=0) <= 0.025).float().mean().item())
+            mean_act = h.abs().mean(dim=0)
+            out["dormant_frac"] = float((mean_act <= 0.025 * (mean_act.mean() + 1e-8)).float().mean().item())
             out["feature_rank"] = _effective_rank(h)
         return out
 

@@ -288,17 +288,25 @@ Swapping **only the optimizer** on identical PPO — each tuned independently wi
 ## Quickstart
 
 ```bash
-# 1. Core pure-C11 benchmark engine (NumPy + Gymnasium, zero PyTorch):
+# 1. Core single-source C11 (+ optional CUDA) benchmark engine (NumPy + Gymnasium, zero PyTorch):
 CARTRIDGE_NATIVE=1 pip install -e .
 cartridge doctor
 
-# 2. Optional PyTorch + HeavyBall extras for the 21 standalone submissions:
+# 2. Optional PyTorch (2.7+) + HeavyBall extras for the 21 standalone submissions (including compute_dqn):
 CARTRIDGE_NATIVE=1 pip install -e ".[submissions]"
 
-# 3. Run PrismBO-tuned standalone submissions on any of the 8 bundled schedules:
+# 3. Run PrismBO-tuned standalone submissions or JSON presets on any of the 8 bundled schedules:
 cartridge run random ppo ppo_gru ppo_ewc rainbow rainbow_redo rainbow_clear sac_clear \
   --benchmark breakout_pong --hparams-dir submissions/tuned/breakout_pong \
   --device cuda:0 --out-dir results/breakout_pong
+
+# Off-policy submissions expose general replay/scaling knobs (replay_mode, width_mult, rr_level)
+# directly, and reusable configurations load cleanly as first-class JSON presets:
+cartridge run submissions/tuned/presets/rainbow_recency.json \
+  --benchmark breakout_pong --device cuda:0 --out-dir results/rainbow_recency
+# Or override inline on top of a base submission or preset:
+cartridge run rainbow:replay_mode=recency,width_mult=2.0,buffer_size=10000000,rr_level=2 \
+  --benchmark breakout_pong --device cuda:0 --out-dir results/rainbow_wide_recency
 
 # 4. Generate publication tables (Markdown / LaTeX / CSV / JSON), canaries, diagnostics & figures:
 cartridge report results/breakout_pong --compare ppo --canaries --diagnostics \
@@ -307,7 +315,7 @@ cartridge report results/breakout_pong --compare ppo --canaries --diagnostics \
 # 5. Aggregate across multiple schedules (rliable IQM, 95% bootstrap CIs, P(>ppo), forest plot):
 cartridge report --suite results/ --compare ppo --forest-plot figures/suite_forest.png
 
-# 6. Tune any standalone submission's SEARCH_SPACE with PrismBO on a disjoint seed:
+# 6. Tune any standalone submission's SEARCH_SPACE (VRAM-aware JobPool packing across GPUs) with PrismBO:
 pip install -e ".[hpo]" && pip install 'git+https://github.com/HomebrewML/LightBench.git@feat/prismbo-v5'
 cartridge tune submissions/rainbow_clear.py --benchmark breakout_pong --step-scale 0.25 \
   --trials 16 --batch-size 4 --device cuda:0,cuda:1 --workers 4 --out-dir results/hpo/rainbow_clear
@@ -339,10 +347,10 @@ run_benchmark(["ppo", "ppo_gru", "rainbow_clear", "sac_clear", "submissions/my_m
 ## Repository Structure & Open Dataset
 
 ```text
-csrc/                 Pure-C11 17-game procedural Atari engine + 64×64 RGB rasterizer
-cartridge/            Zero-PyTorch core (AtariCEnv, Schedule, Agent, runner, rliable metrics, CLI, PrismBO hook)
+csrc/                 Single-source C11 + optional CUDA 17-game procedural Atari engine + 64×64 RGB rasterizer
+cartridge/            Zero-PyTorch core (AtariCEnv, AtariCUDAEnv, Schedule, Agent, VRAM-aware JobPool, metrics, CLI, PrismBO hook)
 cartridge/benchmarks/ Eight canonical Schedule JSON benchmarks (breakout_pong … atari_17g)
-submissions/          Twenty standalone single-file baselines + 25 PrismBO-tuned configs
+submissions/          21 standalone single-file baselines (incl. compute_dqn) + 25 PrismBO-tuned configs & JSON presets
 ```
 
 All **751** held-out multi-seed evaluation traces, 17-game calibration runs, and **25** PrismBO HPO histories are published in the `v1.0.0` release archive (`cartridge-v1.0.0-results.tar.gz`). See [CONTRIBUTING.md](CONTRIBUTING.md) to submit a standalone algorithm. Licensed under **Apache-2.0**.

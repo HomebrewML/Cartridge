@@ -16,6 +16,15 @@ from torch import nn
 from cartridge.agent import Agent, EnvSpec
 from cartridge.cuda_env import render_fifo_pairs_gpu
 
+_RR_MAP: dict[int, tuple[int, int]] = {
+    -2: (4, 1),
+    -1: (2, 1),
+    0: (1, 1),
+    1: (1, 2),
+    2: (1, 4),
+    3: (1, 8),
+}
+
 SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "lr", "low": 5e-5, "high": 1e-3, "log": True, "role": "lr"},
     {"name": "tau", "low": 0.002, "high": 0.05, "log": True, "role": "generic"},
@@ -25,6 +34,26 @@ SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "redo_tau", "low": 0.01, "high": 0.15, "log": True, "role": "generic"},
     {"name": "redo_interval", "low": 250, "high": 3000, "log": True, "is_int": True, "role": "generic"},
 ]
+
+
+def search_space_for(hparams: dict[str, object]) -> list[dict[str, object]]:
+    """Return replay-aware search bounds (classic for small uniform FIFO; wide RR-based for recency/large buffers)."""
+    mode = str(hparams.get("replay_mode", "fifo")).strip().lower()
+    buf_sz = int(hparams.get("buffer_size", 50_000))
+    if mode == "recency" or buf_sz >= 500_000 or hparams.get("rr_level") is not None:
+        space: list[dict[str, object]] = [
+            {"name": "lr", "low": 3e-5, "high": 2.5e-3, "log": True, "role": "lr"},
+            {"name": "tau", "low": 0.001, "high": 0.2, "log": True, "role": "generic"},
+            {"name": "eps_end", "low": 0.005, "high": 0.15, "log": True, "role": "generic"},
+            {"name": "rr_level", "low": -2, "high": 2, "log": False, "is_int": True, "role": "generic"},
+            {"name": "n_step", "low": 1, "high": 5, "log": False, "is_int": True, "role": "generic"},
+            {"name": "redo_tau", "low": 0.01, "high": 0.15, "log": True, "role": "generic"},
+            {"name": "redo_interval", "low": 250, "high": 3000, "log": True, "is_int": True, "role": "generic"},
+        ]
+        if mode == "recency" and "recent_frac" not in hparams:
+            space.append({"name": "recent_frac", "low": 0.0, "high": 0.75, "log": False, "role": "generic"})
+        return space
+    return [dict(item) for item in SEARCH_SPACE]
 
 
 def _ortho(layer: nn.Module, gain: float) -> nn.Module:
@@ -79,17 +108,24 @@ def _dlpack_obs(obs_gpu: Any) -> torch.Tensor:
 
 
 class _DistributionalDuelingCNN(nn.Module):
-    def __init__(self, in_channels: int, num_actions: int, hidden_size: int, n_atoms: int) -> None:
+    def __init__(self, in_channels: int, num_actions: int, hidden_size: int, n_atoms: int, width_mult: float = 1.0) -> None:
         super().__init__()
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        wm = float(width_mult)
+        c1 = max(8, round(32 * wm))
+        c2 = max(8, round(64 * wm))
+        c3 = max(8, round(64 * wm))
+        h_dim = max(16, round(hidden_size * wm))
         self.num_actions = int(num_actions)
         self.n_atoms = int(n_atoms)
-        self.c1 = _ortho(nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), math.sqrt(2.0))
-        self.c2 = _ortho(nn.Conv2d(32, 64, kernel_size=4, stride=2), math.sqrt(2.0))
-        self.c3 = _ortho(nn.Conv2d(64, 64, kernel_size=3, stride=1), math.sqrt(2.0))
-        self.fc = _ortho(nn.Linear(64 * 4 * 4, hidden_size), math.sqrt(2.0))
-        self.norm = nn.LayerNorm(hidden_size)
-        self.val = _ortho(nn.Linear(hidden_size, self.n_atoms), 1.0)
-        self.adv = _ortho(nn.Linear(hidden_size, self.num_actions * self.n_atoms), 0.01)
+        self.c1 = _ortho(nn.Conv2d(in_channels, c1, kernel_size=8, stride=4), math.sqrt(2.0))
+        self.c2 = _ortho(nn.Conv2d(c1, c2, kernel_size=4, stride=2), math.sqrt(2.0))
+        self.c3 = _ortho(nn.Conv2d(c2, c3, kernel_size=3, stride=1), math.sqrt(2.0))
+        self.fc = _ortho(nn.Linear(c3 * 4 * 4, h_dim), math.sqrt(2.0))
+        self.norm = nn.LayerNorm(h_dim)
+        self.val = _ortho(nn.Linear(h_dim, self.n_atoms), 1.0)
+        self.adv = _ortho(nn.Linear(h_dim, self.num_actions * self.n_atoms), 0.01)
 
     def activations(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         a1 = F.relu(self.c1(x))
@@ -123,6 +159,7 @@ class _NStepFIFOBuffer:
         self.disc = np.empty(self.cap, dtype=np.float32)
         self.size = 0
         self.ptr = 0
+        self.last_sample_age = 0.0
 
     def _grow(self, needed: int) -> None:
         if self.cap >= self.max_cap:
@@ -188,8 +225,34 @@ class _NStepFIFOBuffer:
         self.ptr = (self.ptr + n) % self.cap
         self.size = min(self.cap, self.size + n)
 
-    def sample(self, batch_size: int, rng: np.random.Generator, device: torch.device) -> tuple[torch.Tensor, ...]:
-        idx = rng.integers(0, self.size, size=batch_size)
+    def sample(
+        self,
+        batch_size: int,
+        rng: np.random.Generator,
+        device: torch.device,
+        *,
+        recent_frac: float = 0.0,
+        recent_window: int = 250_000,
+    ) -> tuple[torch.Tensor, ...]:
+        if recent_frac > 0.0:
+            n_rec = max(0, min(batch_size, round(batch_size * recent_frac)))
+            rec_span = max(1, min(self.size, int(recent_window)))
+            head = (self.size - 1) if self.size < self.cap else ((self.ptr - 1) % self.cap)
+            if n_rec > 0:
+                off_rec = rng.integers(0, rec_span, size=n_rec)
+                idx_rec = (head - off_rec) % self.cap if self.size >= self.cap else (head - off_rec)
+            else:
+                idx_rec = np.empty(0, dtype=np.int64)
+            n_uni = batch_size - n_rec
+            if n_uni > 0:
+                idx_uni = rng.integers(0, self.size, size=n_uni)
+                idx = np.concatenate((idx_rec, idx_uni)) if n_rec > 0 else idx_uni
+            else:
+                idx = idx_rec
+        else:
+            idx = rng.integers(0, self.size, size=batch_size)
+        ages = (self.size - 1) - idx if self.size < self.cap else (self.ptr - 1 - idx) % self.cap
+        self.last_sample_age = float(np.mean(ages))
         return (
             torch.as_tensor(self.obs[idx], dtype=torch.uint8, device=device),
             torch.as_tensor(self.act[idx], dtype=torch.long, device=device),
@@ -225,6 +288,7 @@ class _GPUNStepStateFIFOBuffer:
         self.newest_valid_t = 0
         self.valid_ticks = 0
         self.size = 0
+        self.last_sample_age_t: torch.Tensor | None = None
 
     def finish_prev(
         self,
@@ -276,8 +340,23 @@ class _GPUNStepStateFIFOBuffer:
         *,
         obs_format: str,
         stream: int,
+        recent_frac: float = 0.0,
+        recent_window: int = 250_000,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        off = torch.randint(0, self.valid_ticks, (batch_size,), device=self.device)
+        if recent_frac > 0.0:
+            n_rec = max(0, min(batch_size, round(batch_size * recent_frac)))
+            rec_ticks = max(1, min(self.valid_ticks, (int(recent_window) + self.n_envs - 1) // self.n_envs))
+            if n_rec >= batch_size:
+                off = torch.randint(0, rec_ticks, (batch_size,), device=self.device)
+            elif n_rec <= 0:
+                off = torch.randint(0, self.valid_ticks, (batch_size,), device=self.device)
+            else:
+                off_rec = torch.randint(0, rec_ticks, (n_rec,), device=self.device)
+                off_uni = torch.randint(0, self.valid_ticks, (batch_size - n_rec,), device=self.device)
+                off = torch.cat((off_rec, off_uni), dim=0)
+        else:
+            off = torch.randint(0, self.valid_ticks, (batch_size,), device=self.device)
+        self.last_sample_age_t = ((off.float().mean() + 0.5) * float(self.n_envs)).detach()
         t_idx = ((self.newest_valid_t - off) % self.t_cap).contiguous()
         e_idx = torch.randint(0, self.n_envs, (batch_size,), device=self.device)
         adv_b = self.ring_adv[t_idx, e_idx].contiguous()
@@ -308,6 +387,27 @@ class RainbowReDoSubmission(Agent):
 
     cost_weight: float = 3.0
 
+    @classmethod
+    def estimate_cost(cls, hparams: dict[str, Any] | None = None) -> float:
+        hp = hparams or {}
+        opt = str(hp.get("opt", "")).strip().lower()
+        opt_mul = 1.4 if opt.startswith("hb:") else 1.0
+        if hp.get("rr_level") is not None:
+            tf, gs = _RR_MAP.get(int(hp["rr_level"]), (1, 2))
+        else:
+            tf = max(1, int(hp.get("train_freq", 1)))
+            gs = max(1, int(hp.get("grad_steps", 2)))
+        rr = float(gs) / float(tf)
+        return (1.5 + 0.75 * rr) * opt_mul
+
+    @classmethod
+    def estimate_vram_gb(cls, hparams: dict[str, Any] | None = None) -> float:
+        hp = hparams or {}
+        buf = max(0, int(hp.get("buffer_size", 50_000)))
+        wm = float(hp.get("width_mult", 1.0))
+        bs = int(hp.get("batch_size", 256))
+        return 1.6 + (0.6 if wm > 1.5 else 0.0) + (0.4 if bs >= 512 else 0.0) + float(buf) * 630.0 / float(1024**3)
+
     def __init__(
         self,
         spec: EnvSpec,
@@ -324,6 +424,7 @@ class RainbowReDoSubmission(Agent):
         learning_starts: int = 2_000,
         train_freq: int = 1,
         grad_steps: int = 2,
+        rr_level: int | None = None,
         tau: float = 0.005,
         eps_start: float = 1.0,
         eps_end: float = 0.03,
@@ -334,18 +435,23 @@ class RainbowReDoSubmission(Agent):
         max_grad_norm: float = 10.0,
         weight_decay: float = 0.0,
         opt: str = "adamw",
+        width_mult: float = 1.0,
+        replay_mode: str = "fifo",
+        recent_frac: float | None = None,
+        recent_window: int = 250_000,
     ) -> None:
         self.spec = spec
         self.device = torch.device(spec.device)
         self._is_cuda = self.device.type == "cuda"
-        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
-        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
-        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         if self._is_cuda:
+            torch.cuda.set_device(self.device)
             torch.backends.cudnn.benchmark = True
             torch.set_float32_matmul_precision("high")
         else:
             torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
+        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
+        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         torch.manual_seed(spec.seed)
         self._rng = np.random.default_rng(spec.seed)
 
@@ -359,9 +465,18 @@ class RainbowReDoSubmission(Agent):
 
         self.buffer_cap = int(buffer_size)
         self.batch_size = max(16, int(batch_size))
-        self.learning_starts = max(self.batch_size, int(learning_starts))
-        self.train_freq = max(1, int(train_freq))
-        self.grad_steps = max(1, int(grad_steps))
+        self.learning_starts = min(self.buffer_cap, max(self.batch_size, int(learning_starts)))
+        if rr_level is not None:
+            if isinstance(rr_level, bool) or int(rr_level) not in _RR_MAP:
+                raise ValueError(f"Unknown rr_level={rr_level!r}; expected one of {sorted(_RR_MAP)}")
+            lv = int(rr_level)
+            self.train_freq, self.grad_steps = _RR_MAP[lv]
+            self.rr_level: int | None = lv
+        else:
+            self.train_freq = max(1, int(train_freq))
+            self.grad_steps = max(1, int(grad_steps))
+            self.rr_level = None
+        self.effective_rr = float(self.grad_steps) / float(self.train_freq)
         self.tau = float(tau)
         self.eps_start = float(eps_start)
         self.eps_end = float(eps_end)
@@ -370,12 +485,28 @@ class RainbowReDoSubmission(Agent):
         self.redo_tau = float(redo_tau)
         self.redo_interval = max(1, int(redo_interval))
         self.max_grad_norm = float(max_grad_norm)
+        if isinstance(width_mult, bool) or not math.isfinite(float(width_mult)) or float(width_mult) <= 0.0:
+            raise ValueError(f"width_mult must be finite and > 0, got {width_mult!r}")
+        self.width_mult = float(width_mult)
+        mode = str(replay_mode).strip().lower()
+        if mode not in ("fifo", "recency"):
+            raise ValueError(f"Unknown replay_mode={replay_mode!r}; expected fifo|recency")
+        self.replay_mode = mode
+        if recent_frac is None:
+            self.recent_frac = 0.5 if mode == "recency" else 0.0
+        else:
+            if isinstance(recent_frac, bool) or not math.isfinite(float(recent_frac)) or not (0.0 <= float(recent_frac) <= 1.0):
+                raise ValueError(f"recent_frac must be finite in [0.0, 1.0], got {recent_frac!r}")
+            self.recent_frac = float(recent_frac)
+        if isinstance(recent_window, bool) or int(recent_window) < 1:
+            raise ValueError(f"recent_window must be >= 1, got {recent_window!r}")
+        self.recent_window = int(recent_window)
 
         c_in = int(spec.obs_shape[0])
-        self.q_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(
+        self.q_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms, width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
-        self.target_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(
+        self.target_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms, width_mult=self.width_mult).to(
             device=self.device, memory_format=torch.channels_last
         )
         self.target_net.load_state_dict(self.q_net.state_dict())
@@ -590,7 +721,13 @@ class RainbowReDoSubmission(Agent):
 
     def _train_step(self) -> None:
         assert self.buf is not None
-        obs_u8, act, rew, done, next_u8, disc = self.buf.sample(self.batch_size, self._rng, self.device)
+        obs_u8, act, rew, done, next_u8, disc = self.buf.sample(
+            self.batch_size,
+            self._rng,
+            self.device,
+            recent_frac=self.recent_frac,
+            recent_window=self.recent_window,
+        )
         self._train_on_batch(self._to_float(obs_u8), act, rew, done, self._to_float(next_u8), disc)
 
     def act(self, obs: np.ndarray, rewards: np.ndarray, dones: np.ndarray, *, eval_mode: bool = False) -> np.ndarray:
@@ -668,7 +805,13 @@ class RainbowReDoSubmission(Agent):
                 assert self._gpu_obs_b is not None and self._gpu_nobs_b is not None
                 for _ in range(self.grad_steps):
                     o_f, a_b, r_b, d_b, no_f, dc_b = self._gpu_buf.sample_render(
-                        self.batch_size, self._gpu_obs_b, self._gpu_nobs_b, obs_format=self.preferred_obs_format, stream=stream
+                        self.batch_size,
+                        self._gpu_obs_b,
+                        self._gpu_nobs_b,
+                        obs_format=self.preferred_obs_format,
+                        stream=stream,
+                        recent_frac=self.recent_frac,
+                        recent_window=self.recent_window,
                     )
                     self._train_on_batch(o_f, a_b, r_b, d_b, no_f, dc_b)
 
@@ -689,8 +832,17 @@ class RainbowReDoSubmission(Agent):
             "updates": float(self.updates),
             "q_mean": float(self._last_q_mean_t.item()) if self._last_q_mean_t is not None else 0.0,
             "buffer_size": bsize,
+            "buffer_fill_frac": float(min(1.0, bsize / max(1.0, float(self.buffer_cap)))),
+            "effective_rr": float(self.effective_rr),
             "redo_recycled": float(self.redo_recycled),
         }
+        if self._gpu_buf is not None and self._gpu_buf.valid_ticks > 0:
+            age_t = self._gpu_buf.last_sample_age_t
+            out["sample_age_steps"] = float(age_t.item()) if age_t is not None else 0.0
+        elif self.buf is not None:
+            out["sample_age_steps"] = float(self.buf.last_sample_age)
+        else:
+            out["sample_age_steps"] = 0.0
         if sample_obs is None:
             return out
         if isinstance(sample_obs, np.ndarray):

@@ -23,7 +23,7 @@ from cartridge.agent import (
     agent_supports_gpu,
     load_submission,
 )
-from cartridge.cuda_env import AtariCUDAEnv, has_cuda_engine
+from cartridge.cuda_env import AtariCUDAEnv, cuda_device_total_memory_gb, has_cuda_engine, parse_cuda_device_id
 from cartridge.env import NUM_ACTIONS, OBS_MODE_MAP, REWARD_MODE_MAP, AtariCEnv
 from cartridge.games import resolve_game_id
 from cartridge.metrics import EvalPoint, PhaseRecord, RunTrace
@@ -663,19 +663,90 @@ def estimate_job_cost(job: dict[str, Any]) -> float:
     return weight * max(1, total_steps)
 
 
-class JobPool:
-    """Unified worker pool: runs in-process for `max_workers <= 1`, or LPT subprocesses with shared compile cache."""
+def estimate_job_vram_gb(job: dict[str, Any]) -> float:
+    """Estimate peak GPU memory in GiB for VRAM-aware First-Fit Decreasing pool packing."""
+    vram = float(job.get("vram_gb", 0.0))
+    if vram > 0.0:
+        return vram
+    sub_spec = str(job.get("submission", ""))
+    if sub_spec:
+        hp = job.get("hparams")
+        loaded = load_submission(sub_spec, extra_hparams=hp if isinstance(hp, dict) else None)
+        return max(0.1, float(loaded.cls.estimate_vram_gb(loaded.hparams)))
+    return 1.5
 
-    def __init__(self, *, max_workers: int, device: str, prefix: str = "cartridge_jobs_") -> None:
+
+class JobPool:
+    """Unified worker pool: runs in-process for `max_workers <= 1`, or VRAM-aware LPT subprocesses."""
+
+    def __init__(
+        self,
+        *,
+        max_workers: int,
+        device: str,
+        prefix: str = "cartridge_jobs_",
+        max_vram_gb: float | None = None,
+    ) -> None:
         self.max_workers = max(1, int(max_workers))
         self.devices = resolve_devices(device)
         self._dev_busy: dict[str, int] = {d: 0 for d in self.devices}
+        self._dev_vram_used: dict[str, float] = {d: 0.0 for d in self.devices}
+        self._dev_vram_budget: dict[str, float] = {}
+        for d in self.devices:
+            if d.startswith("cuda"):
+                if max_vram_gb is not None:
+                    self._dev_vram_budget[d] = max(0.5, float(max_vram_gb))
+                else:
+                    tot = cuda_device_total_memory_gb(parse_cuda_device_id(d))
+                    self._dev_vram_budget[d] = (0.85 * tot) if tot > 0.0 else math.inf
+            else:
+                self._dev_vram_budget[d] = math.inf
         self._prefix = prefix
         self._tdir_obj: tempfile.TemporaryDirectory[str] | None = None
         self._tdir: str = ""
         self._next_id = 0
-        self._active: list[tuple[subprocess.Popen[bytes], Any, Path, str, str, Any, float]] = []
+        self._active: list[tuple[subprocess.Popen[bytes], Any, Path, str, str, float, Any, float]] = []
         self._ready: list[tuple[Any, float]] = []
+
+    def _pick_device(self, vram_gb: float) -> str | None:
+        if self.max_workers <= 1:
+            return self.devices[0] if not self._active else None
+        if len(self._active) >= self.max_workers:
+            return None
+        v = max(0.0, float(vram_gb))
+        fitting = [
+            d
+            for d in self.devices
+            if self._dev_busy[d] == 0 or (self._dev_vram_used[d] + v <= self._dev_vram_budget[d] + 1e-9)
+        ]
+        if not fitting:
+            return None
+        return min(fitting, key=lambda d: (self._dev_busy[d], self._dev_vram_used[d]))
+
+    def can_fit(self, vram_gb: float = 0.0) -> bool:
+        """Return True when a job requiring `vram_gb` can be launched immediately."""
+        return self._pick_device(vram_gb) is not None
+
+    def available_slots(self, vram_gb: float = 0.0) -> int:
+        """Return how many concurrent jobs of size `vram_gb` fit right now across all devices."""
+        if self.max_workers <= 1:
+            return 1 if not self._active else 0
+        rem_global = self.max_workers - len(self._active)
+        if rem_global <= 0:
+            return 0
+        v = max(0.0, float(vram_gb))
+        total_slots = 0
+        for d in self.devices:
+            budget = self._dev_vram_budget[d]
+            if not math.isfinite(budget) or v <= 0.0:
+                return rem_global
+            if self._dev_busy[d] == 0:
+                total_slots += max(1, int((budget + 1e-9) // v))
+            else:
+                rem_mem = budget - self._dev_vram_used[d]
+                if rem_mem + 1e-9 >= v:
+                    total_slots += int((rem_mem + 1e-9) // v)
+        return min(rem_global, total_slots)
 
     def __enter__(self) -> Self:
         if self.max_workers > 1:
@@ -705,7 +776,10 @@ class JobPool:
         return len(self._active)
 
     def submit(self, job: dict[str, Any], *, label: str, meta: Any = None) -> None:
-        dev = min(self.devices, key=lambda d: self._dev_busy[d])
+        vram_gb = estimate_job_vram_gb(job)
+        dev = self._pick_device(vram_gb)
+        if dev is None:
+            raise RuntimeError(f"JobPool cannot fit '{label}' ({vram_gb:.2f} GiB) within active worker/VRAM budgets")
         job_copy = dict(job)
         job_copy["config"] = {**job["config"], "device": dev}
 
@@ -731,6 +805,9 @@ class JobPool:
         log_path = Path(self._tdir) / f"job_{jid}.log"
         log_fh = log_path.open("w", encoding="utf-8")
         env = os.environ.copy()
+        thr = str(max(1, int(job_copy["config"].get("num_threads", 1))))
+        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env.setdefault(var, thr)
         env.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(tempfile.gettempdir(), "cartridge_inductor_cache"))
         env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "2")
         proc = subprocess.Popen(
@@ -745,22 +822,26 @@ class JobPool:
             env=env,
         )
         self._dev_busy[dev] += 1
-        self._active.append((proc, log_fh, log_path, label, dev, meta, time.perf_counter()))
+        self._dev_vram_used[dev] += max(0.0, vram_gb)
+        self._active.append((proc, log_fh, log_path, label, dev, max(0.0, vram_gb), meta, time.perf_counter()))
 
     def poll_completed(self) -> list[tuple[Any, float]]:
         done: list[tuple[Any, float]] = list(self._ready)
         self._ready.clear()
         if not self._active:
             return done
-        next_active: list[tuple[subprocess.Popen[bytes], Any, Path, str, str, Any, float]] = []
+        next_active: list[tuple[subprocess.Popen[bytes], Any, Path, str, str, float, Any, float]] = []
         failed: list[str] = []
         for item in self._active:
-            proc, log_fh, log_path, label, dev, meta, t0 = item
+            proc, log_fh, log_path, label, dev, vram_gb, meta, t0 = item
             rc = proc.poll()
             if rc is None:
                 next_active.append(item)
                 continue
             self._dev_busy[dev] = max(0, self._dev_busy[dev] - 1)
+            self._dev_vram_used[dev] = (
+                0.0 if self._dev_busy[dev] == 0 else max(0.0, self._dev_vram_used[dev] - vram_gb)
+            )
             log_fh.close()
             if rc != 0:
                 tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-800:]
@@ -773,19 +854,36 @@ class JobPool:
         return done
 
 
-def run_jobs_parallel(jobs: list[dict[str, Any]], *, workers: int, device: str) -> None:
-    """Execute independent jobs using LPT ordering and the unified per-device `JobPool`."""
+def run_jobs_parallel(
+    jobs: list[dict[str, Any]],
+    *,
+    workers: int,
+    device: str,
+    max_vram_gb: float | None = None,
+) -> None:
+    """Execute independent jobs using VRAM-aware First-Fit Decreasing + LPT ordering."""
     if not jobs:
         return
-    ordered = [j for _, j in sorted(((estimate_job_cost(j), j) for j in jobs), key=lambda pair: pair[0], reverse=True)]
+    ordered = [
+        j
+        for _, j in sorted(
+            (((estimate_job_vram_gb(j), estimate_job_cost(j)), j) for j in jobs),
+            key=lambda pair: pair[0],
+            reverse=True,
+        )
+    ]
     max_w = resolve_workers(workers, device, len(ordered))
     pending = list(ordered)
-    with JobPool(max_workers=max_w, device=device) as pool:
+    with JobPool(max_workers=max_w, device=device, max_vram_gb=max_vram_gb) as pool:
         while pending or pool.active_count > 0:
-            while pending and pool.active_count < max_w:
-                job = pending.pop(0)
-                lbl = f"{job.get('name', job['submission'])} seed={job['seed']}"
-                pool.submit(job, label=lbl, meta=lbl)
+            still_pending: list[dict[str, Any]] = []
+            for job in pending:
+                if pool.can_fit(estimate_job_vram_gb(job)):
+                    lbl = f"{job.get('name', job['submission'])} seed={job['seed']}"
+                    pool.submit(job, label=lbl, meta=lbl)
+                else:
+                    still_pending.append(job)
+            pending = still_pending
             for lbl, _ in pool.poll_completed():
                 if max_w > 1:
                     print(f"[done] {lbl}", flush=True)
@@ -824,6 +922,7 @@ def run_benchmark(
         if hparams_map and loaded.name in hparams_map:
             extra_hp = {**hparams_map[loaded.name], **extra_hp}
         cost_w = float(loaded.cls.estimate_cost(extra_hp))
+        vram_gb = float(loaded.cls.estimate_vram_gb(extra_hp))
         paths: list[Path] = []
         for sd in seed_list:
             out_path = sub_dir / f"seed_{sd}.json"
@@ -848,6 +947,7 @@ def run_benchmark(
                     "seed": int(sd),
                     "hparams": extra_hp,
                     "cost_weight": cost_w,
+                    "vram_gb": vram_gb,
                     "schedule": sched_dict,
                     "config": dict(cfg_dict),
                     "out_path": str(out_path),

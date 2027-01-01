@@ -129,14 +129,15 @@ class PPOShrinkPerturbSubmission(Agent):
         self.spec = spec
         self.device = torch.device(spec.device)
         self._is_cuda = self.device.type == "cuda"
-        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
-        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
-        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         if self._is_cuda:
+            torch.cuda.set_device(self.device)
             torch.backends.cudnn.benchmark = True
             torch.set_float32_matmul_precision("high")
         else:
             torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
+        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
+        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
         torch.manual_seed(spec.seed)
         np.random.seed(spec.seed & 0xFFFFFFFF)
 
