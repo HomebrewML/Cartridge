@@ -1,0 +1,17 @@
+{
+  "submission": "/workspace/cartridge/submissions/replay_scaling/rainbow_buf_2k.py",
+  "name": "rainbow_buf_2k",
+  "schedule": "breakout_pong",
+  "tune_seed": 0,
+  "step_scale": 1.0,
+  "n_trials": 16,
+  "best_score": 0.5579168363263353,
+  "best_hparams": {
+    "lr": 0.0006213138069957418,
+    "tau": 0.04790625796098638,
+    "eps_end": 0.012528089724836142,
+    "rr_level": 2,
+    "n_step": 2
+  },
+  "best_trial_id": 13
+}

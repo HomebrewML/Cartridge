@@ -1,0 +1,11 @@
+{
+  "name": "stationary_ms_pacman",
+  "games": ["ms_pacman"],
+  "rounds": 1,
+  "steps": 10000000,
+  "eval_games": ["ms_pacman"],
+  "eval_every": 250000,
+  "eval_episodes": 32,
+  "num_envs": 256,
+  "seeds": [100, 101, 102]
+}

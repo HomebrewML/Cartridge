@@ -1,0 +1,11 @@
+{
+  "name": "atari_4g_hard_r2",
+  "games": ["ms_pacman", "space_invaders", "kangaroo", "asterix"],
+  "rounds": 2,
+  "steps": 2500000,
+  "eval_games": ["ms_pacman", "space_invaders", "kangaroo", "asterix"],
+  "eval_every": 1250000,
+  "eval_episodes": 24,
+  "num_envs": 256,
+  "seeds": [100, 101, 102]
+}

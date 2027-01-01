@@ -27,6 +27,7 @@ EXPECTED_SUBMISSIONS = [
     "ppo_shrink_perturb",
     "rainbow",
     "rainbow_clear",
+    "rainbow_recency",
     "rainbow_redo",
     "random",
     "sac",

@@ -1,0 +1,11 @@
+{
+  "name": "atari_16g_r1_10m",
+  "games": ["ms_pacman", "space_invaders", "kangaroo", "asterix", "seaquest", "qbert", "berzerk", "road_runner", "amidar", "bank_heist", "beam_rider", "centipede", "demon_attack", "gopher", "yars_revenge", "pong"],
+  "rounds": 1,
+  "steps": 2500000,
+  "eval_games": ["ms_pacman", "space_invaders", "kangaroo", "asterix", "seaquest", "qbert", "berzerk", "road_runner", "amidar", "bank_heist", "beam_rider", "centipede", "demon_attack", "gopher", "yars_revenge", "pong"],
+  "eval_every": 1250000,
+  "eval_episodes": 16,
+  "num_envs": 256,
+  "seeds": [100, 101, 102]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "stationary_breakout",
+  "games": ["breakout"],
+  "rounds": 1,
+  "steps": 10000000,
+  "eval_games": ["breakout"],
+  "eval_every": 250000,
+  "eval_episodes": 32,
+  "num_envs": 256,
+  "seeds": [100, 101, 102]
+}

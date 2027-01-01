@@ -1,0 +1,17 @@
+{
+  "submission": "/workspace/cartridge/submissions/replay_scaling/rainbow_buf_20m.py",
+  "name": "rainbow_buf_20m",
+  "schedule": "atari_4g_hard_r2",
+  "tune_seed": 0,
+  "step_scale": 1.0,
+  "n_trials": 16,
+  "best_score": 1.0919789196358733,
+  "best_hparams": {
+    "lr": 0.0011905651929041234,
+    "tau": 0.05756575510409096,
+    "eps_end": 0.012827521271260344,
+    "rr_level": 2,
+    "n_step": 2
+  },
+  "best_trial_id": 14
+}
