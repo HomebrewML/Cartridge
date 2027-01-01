@@ -39,7 +39,7 @@ jobs:
             /tmp/core_venv/bin/python -c "import sys; from cartridge import Schedule, list_benchmarks; assert 'torch' not in sys.modules; assert len(list_benchmarks()) == 8; assert len(Schedule.load('breakout_pong').phases) == 4; assert len(Schedule.load('atari_17g').phases) == 17")
       - name: Install submission and dev dependencies
         run: |
-          pip install "torch>=2.6,<3.0" --index-url https://download.pytorch.org/whl/cpu
+          pip install "torch>=2.7,<3.0" --index-url https://download.pytorch.org/whl/cpu
           pip install --no-build-isolation -e ".[submissions,dev]"
       - name: Architectural gates (zero-except & torch-free core)
         run: |

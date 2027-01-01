@@ -9,17 +9,12 @@
 
 #include "atari_c.h"
 
-static inline float eff_speed2(const AtariEnvState* s) {
-    float sp = s->speed_scale > 0.0f ? s->speed_scale : 1.0f;
-    return clampf(sp, 0.25f, 4.0f);
-}
-
 /* =========================================================================
  * 10. BERZERK (procedural pillars & robot spawns, faster variant 1 & earlier Otto)
  * ========================================================================= */
-static void berzerk_build_room(AtariEnvState* s) {
+ATARI_DEV static void berzerk_build_room(AtariEnvState* s) {
     BerzerkState* b = &s->g.berzerk;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     memset(b->walls, 0, sizeof(b->walls));
     for (int x = 0; x < 11; x++) { b->walls[x] = 1; b->walls[8 * 11 + x] = 1; }
     for (int y = 0; y < 9; y++) { b->walls[y * 11] = 1; b->walls[y * 11 + 10] = 1; }
@@ -58,7 +53,7 @@ static void berzerk_build_room(AtariEnvState* s) {
     b->invuln_timer = 20;
 }
 
-static void berzerk_reset(AtariEnvState* s) {
+ATARI_DEV static void berzerk_reset(AtariEnvState* s) {
     BerzerkState* b = &s->g.berzerk;
     memset(b, 0, sizeof(*b));
     s->lives = 3;
@@ -66,9 +61,9 @@ static void berzerk_reset(AtariEnvState* s) {
     berzerk_build_room(s);
 }
 
-static float berzerk_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float berzerk_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     BerzerkState* b = &s->g.berzerk;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (b->invuln_timer > 0) b->invuln_timer--;
     if (b->fire_cd > 0) b->fire_cd--;
@@ -180,7 +175,7 @@ static float berzerk_tick(AtariEnvState* s, int ale_action, int* life_lost, int*
 /* =========================================================================
  * 11. BANK HEIST (2 procedural wrapping maps, faster police/fuel on variant 1)
  * ========================================================================= */
-static const char* const BANK_MAPS[2][10] = {
+ATARI_CONST char BANK_MAPS[2][10][13] = {
     {
         "####  ######",
         "#....#.....#",
@@ -207,7 +202,7 @@ static const char* const BANK_MAPS[2][10] = {
     },
 };
 
-static void bank_heist_spawn_banks(AtariEnvState* s) {
+ATARI_DEV static void bank_heist_spawn_banks(AtariEnvState* s) {
     BankHeistState* b = &s->g.bank_heist;
     for (int i = 0; i < 3; i++) {
         for (int tries = 0; tries < 40; tries++) {
@@ -219,7 +214,7 @@ static void bank_heist_spawn_banks(AtariEnvState* s) {
     }
 }
 
-static void bank_heist_reset(AtariEnvState* s) {
+ATARI_DEV static void bank_heist_reset(AtariEnvState* s) {
     BankHeistState* b = &s->g.bank_heist;
     memset(b, 0, sizeof(*b));
     s->lives = 3;
@@ -241,11 +236,11 @@ static void bank_heist_reset(AtariEnvState* s) {
     b->invuln_timer = 20;
 }
 
-static float bank_heist_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
-    static const int DX[4] = {1, -1, 0, 0};
-    static const int DY[4] = {0, 0, -1, 1};
+ATARI_DEV static float bank_heist_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+    ATARI_LOCAL_CONST int DX[4] = {1, -1, 0, 0};
+    ATARI_LOCAL_CONST int DY[4] = {0, 0, -1, 1};
     BankHeistState* b = &s->g.bank_heist;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (b->invuln_timer > 0) b->invuln_timer--;
     if (b->move_cd > 0) b->move_cd--;
@@ -331,7 +326,7 @@ static float bank_heist_tick(AtariEnvState* s, int ale_action, int* life_lost, i
 /* =========================================================================
  * 12. AMIDAR (procedural pre-painted edges & tracer spawns/roles, faster variant 1)
  * ========================================================================= */
-static void amidar_reset_board(AtariEnvState* s, int procedural) {
+ATARI_DEV static void amidar_reset_board(AtariEnvState* s, int procedural) {
     AmidarState* a = &s->g.amidar;
     memset(a->h_edge, 0, sizeof(a->h_edge));
     memset(a->v_edge, 0, sizeof(a->v_edge));
@@ -365,7 +360,7 @@ static void amidar_reset_board(AtariEnvState* s, int procedural) {
     a->invuln_timer = 20;
 }
 
-static void amidar_reset(AtariEnvState* s) {
+ATARI_DEV static void amidar_reset(AtariEnvState* s) {
     AmidarState* a = &s->g.amidar;
     memset(a, 0, sizeof(*a));
     s->lives = 3;
@@ -373,7 +368,7 @@ static void amidar_reset(AtariEnvState* s) {
     amidar_reset_board(s, 1);
 }
 
-static float amidar_check_boxes(AmidarState* a) {
+ATARI_DEV static float amidar_check_boxes(AmidarState* a) {
     float bonus = 0.0f;
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 6; c++) {
@@ -387,11 +382,11 @@ static float amidar_check_boxes(AmidarState* a) {
     return bonus;
 }
 
-static float amidar_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
-    static const int DX[4] = {1, -1, 0, 0};
-    static const int DY[4] = {0, 0, -1, 1};
+ATARI_DEV static float amidar_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+    ATARI_LOCAL_CONST int DX[4] = {1, -1, 0, 0};
+    ATARI_LOCAL_CONST int DY[4] = {0, 0, -1, 1};
     AmidarState* a = &s->g.amidar;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (a->invuln_timer > 0) a->invuln_timer--;
     if (a->move_cd > 0) a->move_cd--;
@@ -457,7 +452,7 @@ static float amidar_tick(AtariEnvState* s, int ale_action, int* life_lost, int* 
 /* =========================================================================
  * 13. BEAM RIDER (procedural starting sector & wave, faster variant 1)
  * ========================================================================= */
-static void beam_rider_reset(AtariEnvState* s) {
+ATARI_DEV static void beam_rider_reset(AtariEnvState* s) {
     BeamRiderState* br = &s->g.beam_rider;
     memset(br, 0, sizeof(*br));
     s->lives = 3;
@@ -475,9 +470,9 @@ static void beam_rider_reset(AtariEnvState* s) {
     }
 }
 
-static float beam_rider_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float beam_rider_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     BeamRiderState* br = &s->g.beam_rider;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (br->invuln_timer > 0) br->invuln_timer--;
     if (br->move_cd > 0) br->move_cd--;
@@ -577,7 +572,7 @@ static float beam_rider_tick(AtariEnvState* s, int ale_action, int* life_lost, i
 /* =========================================================================
  * 14. GOPHER (procedural carrot slots out of 6, faster variant 1 dig/pop)
  * ========================================================================= */
-static void gopher_reset(AtariEnvState* s) {
+ATARI_DEV static void gopher_reset(AtariEnvState* s) {
     GopherState* g = &s->g.gopher;
     memset(g, 0, sizeof(*g));
     s->lives = 3;
@@ -595,12 +590,12 @@ static void gopher_reset(AtariEnvState* s) {
     g->g_pos = rng_int(&s->rng_state, 6);
     g->g_dir = 1;
     g->g_mode = 1;
-    g->g_timer = clampi((int)(45.0f / eff_speed2(s)), 16, 45);
+    g->g_timer = clampi((int)(45.0f / eff_speed(s)), 16, 45);
 }
 
-static float gopher_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float gopher_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     GopherState* g = &s->g.gopher;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (g->move_cd > 0) g->move_cd--;
     if (g->act_cd > 0) g->act_cd--;
@@ -657,9 +652,9 @@ static float gopher_tick(AtariEnvState* s, int ale_action, int* life_lost, int* 
 /* =========================================================================
  * 15. KANGAROO (procedural ladders & baby x, faster monkeys/apples on variant 1)
  * ========================================================================= */
-static void kangaroo_reset_floor(AtariEnvState* s, int procedural) {
+ATARI_DEV static void kangaroo_reset_floor(AtariEnvState* s, int procedural) {
     KangarooState* k = &s->g.kangaroo;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     k->px = 0.08f + 0.14f * rng_uniform(&s->rng_state);
     k->py = 0.0f; k->pvy = 0.0f; k->on_ground = 1; k->facing = 1;
     k->timer = 1400;
@@ -692,7 +687,7 @@ static void kangaroo_reset_floor(AtariEnvState* s, int procedural) {
     k->invuln_timer = 20;
 }
 
-static void kangaroo_reset(AtariEnvState* s) {
+ATARI_DEV static void kangaroo_reset(AtariEnvState* s) {
     KangarooState* k = &s->g.kangaroo;
     memset(k, 0, sizeof(*k));
     s->lives = 3;
@@ -700,9 +695,9 @@ static void kangaroo_reset(AtariEnvState* s) {
     kangaroo_reset_floor(s, 1);
 }
 
-static float kangaroo_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float kangaroo_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     KangarooState* k = &s->g.kangaroo;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (k->invuln_timer > 0) k->invuln_timer--;
     if (k->punch_timer > 0) k->punch_timer--;
@@ -790,9 +785,9 @@ static float kangaroo_tick(AtariEnvState* s, int ale_action, int* life_lost, int
 /* =========================================================================
  * 16. ROAD RUNNER (procedural lane/seeds/hazard start, faster variant 1 traffic)
  * ========================================================================= */
-static void road_runner_reset(AtariEnvState* s) {
+ATARI_DEV static void road_runner_reset(AtariEnvState* s) {
     RoadRunnerState* rr = &s->g.road_runner;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     memset(rr, 0, sizeof(*rr));
     s->lives = 3;
     rr->lane = rng_int(&s->rng_state, 4);
@@ -812,9 +807,9 @@ static void road_runner_reset(AtariEnvState* s) {
     rr->haz_vx[0] = ((rr->haz_type[0] == 1) ? -0.017f : -0.010f) * sp;
 }
 
-static float road_runner_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float road_runner_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     RoadRunnerState* rr = &s->g.road_runner;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (rr->invuln_timer > 0) rr->invuln_timer--;
     if (rr->move_cd > 0) rr->move_cd--;
@@ -886,9 +881,9 @@ static float road_runner_tick(AtariEnvState* s, int ale_action, int* life_lost, 
 /* =========================================================================
  * 17. YARS' REVENGE (procedural neutral zone & barrier gaps, faster variant 1)
  * ========================================================================= */
-static void yars_reset_barrier(AtariEnvState* s, int procedural) {
+ATARI_DEV static void yars_reset_barrier(AtariEnvState* s, int procedural) {
     YarsRevengeState* y = &s->g.yars_revenge;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     memset(y->shield, 1, sizeof(y->shield));
     if (procedural) {
         y->nz_x = 0.24f + 0.16f * rng_uniform(&s->rng_state);
@@ -909,7 +904,7 @@ static void yars_reset_barrier(AtariEnvState* s, int procedural) {
     y->mx = 0.85f; y->my = 0.5f;
 }
 
-static void yars_revenge_reset(AtariEnvState* s) {
+ATARI_DEV static void yars_revenge_reset(AtariEnvState* s) {
     YarsRevengeState* y = &s->g.yars_revenge;
     memset(y, 0, sizeof(*y));
     s->lives = 4;
@@ -919,9 +914,9 @@ static void yars_revenge_reset(AtariEnvState* s) {
     y->invuln_timer = 20;
 }
 
-static float yars_revenge_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float yars_revenge_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     YarsRevengeState* y = &s->g.yars_revenge;
-    float sp = eff_speed2(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (y->invuln_timer > 0) y->invuln_timer--;
     if (y->fire_cd > 0) y->fire_cd--;

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import inspect
 import json
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -42,6 +44,14 @@ class Agent(ABC):
     """
 
     spec: EnvSpec
+    preferred_obs_format: str = "nhwc_bf16"
+    cost_weight: float = 1.0
+
+    @classmethod
+    def estimate_cost(cls, hparams: dict[str, Any] | None = None) -> float:
+        """Return relative runtime cost weight for Longest-Processing-Time-First scheduling."""
+        opt = str((hparams or {}).get("opt", "")).strip().lower()
+        return float(cls.cost_weight) * (1.4 if opt.startswith("hb:") else 1.0)
 
     @abstractmethod
     def __init__(self, spec: EnvSpec, **kwargs: Any) -> None:
@@ -58,15 +68,58 @@ class Agent(ABC):
     ) -> np.ndarray:
         """Observe one vectorized transition and return `int32` actions of shape `(num_envs,)`."""
 
-    def diagnostics(self, sample_obs: np.ndarray | None = None) -> dict[str, float]:
-        """Optional internal telemetry (e.g. dormant fraction, feature rank, grad norm)."""
+    def act_gpu(
+        self,
+        obs_gpu: Any,
+        states_gpu: Any,
+        rewards_gpu: Any,
+        dones_gpu: Any,
+        *,
+        eval_mode: bool = False,
+        stream: int = 0,
+    ) -> Any:
+        """Optional zero-copy GPU-resident transition hook returning CUDA int32 DLPack actions."""
+        raise NotImplementedError("This submission does not implement act_gpu()")
+
+    def cuda_stream(self) -> int:
+        """Optional CUDA stream pointer (0 = default stream) for synchronizing GPU env kernels."""
+        return 0
+
+    def diagnostics(self, sample_obs: Any | None = None) -> dict[str, float]:
+        """Optional internal telemetry (e.g. dormant fraction, feature rank, grad norm).
+
+        Accepts polymorphic CPU `np.ndarray` or GPU DLPack / `torch.Tensor` observations
+        (capped consistently at `<= 64` rows).
+        """
         return {}
 
     def save(self, path: str) -> None:
         """Optional checkpoint save hook for rollout rendering and analysis."""
+        raise NotImplementedError("This submission does not implement checkpoint save()")
 
     def load(self, path: str) -> None:
         """Optional checkpoint load hook."""
+        raise NotImplementedError("This submission does not implement checkpoint load()")
+
+
+def agent_supports_gpu(agent: Agent) -> bool:
+    """Return True when `agent` structurally overrides `Agent.act_gpu`."""
+    return type(agent).act_gpu is not Agent.act_gpu
+
+
+def agent_supports_checkpoints(agent: Agent) -> bool:
+    """Return True when `agent` structurally overrides both `Agent.save` and `Agent.load`."""
+    return type(agent).save is not Agent.save and type(agent).load is not Agent.load
+
+
+def load_hparams_json(path: str | Path) -> dict[str, Any]:
+    """Load a JSON hyperparameter dict, unwrapping PrismBO's `best_hparams` object when present."""
+    loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected JSON object in hparams file {path}, got {type(loaded).__name__}")  # noqa: TRY004
+    if "best_hparams" in loaded and isinstance(loaded["best_hparams"], dict):
+        return dict(loaded["best_hparams"])
+    return dict(loaded)
 
 
 def _parse_scalar(raw: str) -> Any:
@@ -121,13 +174,25 @@ def _split_spec(spec: str) -> tuple[str, str | None, dict[str, Any]]:
     return target, class_name, overrides
 
 
+_MODULE_CACHE: dict[str, tuple[int, Any]] = {}
+
+
 def _load_module_from_file(path: Path) -> Any:
-    mod_name = f"cartridge_sub_{path.stem}_{abs(hash(str(path.resolve()))) & 0xFFFFFFFF:x}"
-    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    resolved = path.resolve()
+    key = str(resolved)
+    mtime_ns = resolved.stat().st_mtime_ns
+    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).hexdigest()
+    mod_name = f"cartridge_sub_{path.stem}_{digest}"
+    cached = _MODULE_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns and sys.modules.get(mod_name) is cached[1]:
+        return cached[1]
+    spec = importlib.util.spec_from_file_location(mod_name, key)
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load submission file: {path}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
+    _MODULE_CACHE[key] = (mtime_ns, mod)
     return mod
 
 
@@ -138,7 +203,9 @@ def _resolve_agent_class(mod: Any, class_name: str | None, label: str) -> type[A
             raise TypeError(f"{label}:{class_name} is not a subclass of cartridge.Agent")
         return obj
     explicit = getattr(mod, "AGENT_CLASS", None)
-    if isinstance(explicit, type) and issubclass(explicit, Agent):
+    if explicit is not None:
+        if not (isinstance(explicit, type) and issubclass(explicit, Agent)):
+            raise TypeError(f"{label}.AGENT_CLASS is not a subclass of cartridge.Agent")
         return explicit
     found = [
         obj
@@ -155,18 +222,14 @@ def _resolve_agent_class(mod: Any, class_name: str | None, label: str) -> type[A
 class _BuiltinRandomAgent(Agent):
     """Fallback uniform-random agent when running outside a repo checkout."""
 
+    preferred_obs_format: str = "none"
+
     def __init__(self, spec: EnvSpec) -> None:
         self.spec = spec
         self._rng = np.random.default_rng(spec.seed)
 
     def act(self, obs: np.ndarray, rewards: np.ndarray, dones: np.ndarray, *, eval_mode: bool = False) -> np.ndarray:
         return self._rng.integers(0, self.spec.num_actions, size=obs.shape[0], dtype=np.int32)
-
-    def save(self, path: str) -> None:
-        return None
-
-    def load(self, path: str) -> None:
-        return None
 
 
 @dataclass(frozen=True)
@@ -209,12 +272,7 @@ def load_submission(
         cls = _resolve_agent_class(mod, class_name, target)
     merged: dict[str, Any] = {}
     if hparams_file is not None:
-        hp_path = Path(hparams_file)
-        loaded = json.loads(hp_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict) and "best_hparams" in loaded and isinstance(loaded["best_hparams"], dict):
-            merged.update(loaded["best_hparams"])
-        elif isinstance(loaded, dict):
-            merged.update(loaded)
+        merged.update(load_hparams_json(hparams_file))
     merged.update(inline_hp)
     if extra_hparams:
         merged.update(extra_hparams)
@@ -224,8 +282,6 @@ def load_submission(
         raw_space = space_fn(dict(merged))
     else:
         raw_space = getattr(mod, "SEARCH_SPACE", None) if mod is not None else None
-        if raw_space is None:
-            raw_space = getattr(cls, "SEARCH_SPACE", [])
     search_space = [dict(item) for item in raw_space] if raw_space else []
 
     if name:

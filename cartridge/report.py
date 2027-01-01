@@ -351,9 +351,18 @@ def format_canaries(runs_by_sub: dict[str, list[RunTrace]], *, fmt: str = "markd
             if len(info["rounds"]) >= 2 and g not in repeated_games:
                 repeated_games.append(g)
     if not repeated_games:
+        key = fmt.strip().lower()
+        if key == "json":
+            return "[]"
+        if key == "csv":
+            return ""
+        if key == "latex":
+            return "% No repeated games in this schedule (behavioral canaries require >= 2 rounds)."
         return "_No repeated games in this schedule (behavioral canaries require >= 2 rounds)._"
 
+    fmt_key = fmt.strip().lower()
     blocks: list[str] = []
+    json_blocks: dict[str, list[dict[str, str]]] = {}
     for g in repeated_games:
         n_rounds = max(len(slist[0]["per_game"].get(g, {}).get("rounds", [])) for slist in summaries.values())
         cols = ["Submission", "R0 End"]
@@ -393,8 +402,14 @@ def format_canaries(runs_by_sub: dict[str, list[RunTrace]], *, fmt: str = "markd
                     last_end = end_m
             rows.append((last_end if math.isfinite(last_end) else -1e9, row))
         rows.sort(key=lambda item: item[0], reverse=True)
-        tbl = render_table(cols, [r for _, r in rows], fmt=fmt)
-        blocks.append(f"### {g}\n{tbl}" if fmt.strip().lower() == "markdown" else tbl)
+        sorted_rows = [r for _, r in rows]
+        if fmt_key == "json":
+            json_blocks[g] = [dict(zip(cols, r)) for r in sorted_rows]
+        else:
+            tbl = render_table(cols, sorted_rows, fmt=fmt)
+            blocks.append(f"### {g}\n{tbl}" if fmt_key == "markdown" else tbl)
+    if fmt_key == "json":
+        return json.dumps(json_blocks, indent=2)
     return "\n\n".join(blocks)
 
 
@@ -460,8 +475,9 @@ def plot_continuous_curves(
     _setup_editorial_style(plt)
     if include is not None:
         filtered = {k: v for k, v in runs_by_sub.items() if k in include}
-        if filtered:
-            runs_by_sub = filtered
+        if not filtered:
+            raise ValueError(f"include={include!r} matched 0 submissions")
+        runs_by_sub = filtered
     sample_trace = next(iter(runs_by_sub.values()))[0]
     eval_games = list(dict.fromkeys(k for ep in sample_trace.eval_points for k in ep.scores))
     n_games = len(eval_games)
@@ -582,8 +598,9 @@ def plot_diagnostics(
     _setup_editorial_style(plt)
     if include is not None:
         filtered = {k: v for k, v in runs_by_sub.items() if k in include}
-        if filtered:
-            runs_by_sub = filtered
+        if not filtered:
+            raise ValueError(f"include={include!r} matched 0 submissions")
+        runs_by_sub = filtered
     neural = {
         k: trs
         for k, trs in runs_by_sub.items()
@@ -682,7 +699,7 @@ def plot_suite_forest(
     suite_runs: dict[str, dict[str, list[RunTrace]]],
     output_path: str | Path,
     *,
-    compare: str = "ppo",
+    compare: str | None = None,
     title: str | None = None,
     min_benchmarks: int = 1,
 ) -> str:
@@ -695,6 +712,10 @@ def plot_suite_forest(
     _setup_editorial_style(plt)
     benches = list(suite_runs.keys())
     all_subs = sorted({s for runs in suite_runs.values() for s in runs if s != "random"})
+    if compare is None:
+        eff_compare = "ppo" if "ppo" in all_subs else (all_subs[0] if all_subs else "")
+    else:
+        eff_compare = compare
     per_bs = {(b, s): [summarize_trace(t) for t in trs] for b, runs in suite_runs.items() for s, trs in runs.items()}
 
     rows: list[tuple[str, float, float, float, float, int]] = []
@@ -708,15 +729,15 @@ def plot_suite_forest(
             n_b += 1
             vals = [float(s["mean_norm_auc"]) for s in per_bs[(b, sub)]]
             scores.extend(vals)
-            if (b, compare) in per_bs:
-                ref_vals = [float(s["mean_norm_auc"]) for s in per_bs[(b, compare)]]
+            if eff_compare and (b, eff_compare) in per_bs:
+                ref_vals = [float(s["mean_norm_auc"]) for s in per_bs[(b, eff_compare)]]
                 p = probability_of_improvement(vals, ref_vals)
                 if math.isfinite(p):
                     pois.append(p)
         if not scores or n_b < int(min_benchmarks):
             continue
         iqm_m, iqm_lo, iqm_hi = bootstrap_iqm_ci(scores)
-        poi_m = 0.5 if sub == compare else (float(np.mean(pois)) if pois else float("nan"))
+        poi_m = 0.5 if (eff_compare and sub == eff_compare) else (float(np.mean(pois)) if pois else float("nan"))
         rows.append((sub, iqm_m, iqm_lo, iqm_hi, poi_m, n_b))
 
     rows.sort(key=lambda r: r[1])
@@ -731,21 +752,32 @@ def plot_suite_forest(
 
     from matplotlib.patches import Patch
 
-    fam_info = [_submission_family(r[0], compare) for r in rows]
+    fam_info = [_submission_family(r[0], eff_compare) for r in rows]
     colors1 = [col for _, col in fam_info]
     # Subtle reference row band for the baseline submission across both panels.
     for row_i, r in enumerate(rows):
-        if r[0] == compare:
+        if eff_compare and r[0] == eff_compare:
             ax1.axhspan(row_i - 0.45, row_i + 0.45, color="#F1F5F9", zorder=0)
             ax2.axhspan(row_i - 0.45, row_i + 0.45, color="#F1F5F9", zorder=0)
 
     ax1.barh(y, iqm_m, color=colors1, alpha=0.88, height=0.62, zorder=2)
     ax1.errorbar(iqm_m, y, xerr=iqm_err, fmt="none", ecolor="#0F172A", elinewidth=1.25, capsize=2.8, zorder=3)
-    hi_max = float(np.nanmax([r[3] for r in rows])) if rows else 1.0
-    ax1.set_xlim(0.0, hi_max * 1.15)
+    if rows:
+        lo_raw = float(np.nanmin([r[2] for r in rows]))
+        hi_raw = float(np.nanmax([r[3] for r in rows]))
+        lo_min = min(0.0, lo_raw * 1.15) if math.isfinite(lo_raw) else 0.0
+        hi_max = max(0.0, hi_raw) if math.isfinite(hi_raw) else 1.0
+        if hi_max <= lo_min:
+            hi_max = lo_min + 1.0
+    else:
+        lo_min, hi_max = 0.0, 1.0
+    ax1.set_xlim(lo_min, hi_max * 1.15 if hi_max > 0.0 else max(0.1, hi_max + 0.1))
+    if lo_min < 0.0:
+        ax1.axvline(0.0, color="#334155", linestyle="-", linewidth=0.9, zorder=1)
+    span = max(hi_max - lo_min, 1e-6)
     for row_i, r in enumerate(rows):
-        x_txt = max(r[1], r[3]) + hi_max * 0.022
-        fw = "bold" if (row_i >= len(rows) - 2 or r[0] == compare) else "normal"
+        x_txt = max(r[1], r[3]) + span * 0.022
+        fw = "bold" if (row_i >= len(rows) - 2 or (eff_compare and r[0] == eff_compare)) else "normal"
         ax1.text(x_txt, row_i, f"{r[1]:.3f}", va="center", ha="left", fontsize=8.3, fontweight=fw, color="#1E293B")
     ax1.set_yticks(y, names)
     ax1.set_title("Aggregate Normalized AUC (IQM, 95% Bootstrap CI)", pad=10)
@@ -754,16 +786,22 @@ def plot_suite_forest(
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
 
-    colors2 = ["#64748B" if r[0] == compare else ("#059669" if r[4] >= 0.5 else "#DC2626") for r in rows]
+    colors2 = [
+        "#64748B" if (eff_compare and r[0] == eff_compare) else ("#059669" if r[4] >= 0.5 else "#DC2626") for r in rows
+    ]
     ax2.barh(y, pois, color=colors2, alpha=0.86, height=0.62, zorder=2)
     ax2.axvline(0.5, color="#334155", linestyle="--", linewidth=1.1, zorder=3)
     ax2.set_xlim(0.0, 1.14)
     for row_i, r in enumerate(rows):
         if math.isfinite(r[4]):
-            fw = "bold" if (r[4] >= 0.8 or r[0] == compare) else "normal"
+            fw = "bold" if (r[4] >= 0.8 or (eff_compare and r[0] == eff_compare)) else "normal"
             ax2.text(r[4] + 0.02, row_i, f"{r[4]:.2f}", va="center", ha="left", fontsize=8.3, fontweight=fw, color="#1E293B")
-    ax2.set_title(f"Probability of Improvement vs. {compare}", pad=10)
-    ax2.set_xlabel(f"P(Submission > {compare}) · >0.5 favors submission")
+    if eff_compare:
+        ax2.set_title(f"Probability of Improvement vs. {eff_compare}", pad=10)
+        ax2.set_xlabel(f"P(Submission > {eff_compare}) · >0.5 favors submission")
+    else:
+        ax2.set_title("Probability of Improvement", pad=10)
+        ax2.set_xlabel("P(Submission > baseline) · >0.5 favors submission")
     ax2.grid(True, axis="x", alpha=0.5)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)

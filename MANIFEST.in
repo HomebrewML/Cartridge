@@ -1,5 +1,5 @@
 include LICENSE README.md CITATION.cff pyproject.toml setup.py
-include csrc/*.c csrc/*.h
+include csrc/*.c csrc/*.h csrc/*.cu
 include cartridge/benchmarks/*.json
 prune figures
 prune results

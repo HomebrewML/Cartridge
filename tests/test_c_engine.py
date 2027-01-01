@@ -209,3 +209,53 @@ def test_zero_copy_external_buffer_rejects_silent_copy() -> None:
     wrong_shape = {**base, "rewards": np.zeros(n + 1, dtype=np.float32)}
     with pytest.raises(ValueError, match="shape"):
         AtariCEnv(game="breakout", num_envs=n, buf=wrong_shape)
+
+
+def test_non_sticky_speed_scale_drain_episodes_and_validation() -> None:
+    from cartridge.games import resolve_game_id
+
+    with pytest.raises(TypeError):
+        resolve_game_id(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        AtariCEnv(game="breakout", num_envs=2, variant_id=2)
+    with pytest.raises(ValueError):
+        AtariCEnv(game="breakout", num_envs=2, speed_scale=10.0)
+
+    # variant_id=1 must never make speed_scale=1.25 sticky across clone/restore/configure(variant_id=0).
+    with (
+        AtariCEnv(game="breakout", num_envs=4, variant_id=1, speed_scale=1.0, sticky=0.0, seed=17) as e_v1,
+        AtariCEnv(game="breakout", num_envs=4, variant_id=0, speed_scale=1.0, sticky=0.0, seed=17) as e_ref,
+    ):
+        assert e_v1.speed_scale == pytest.approx(1.0)
+        snap = e_v1.clone_states()
+        e_v1.restore_states(snap)
+        assert e_v1.speed_scale == pytest.approx(1.0)
+        e_v1.configure(variant_id=0)
+        e_v1.reset(seed=17)
+        e_ref.reset(seed=17)
+        acts = np.full(4, 2, dtype=np.int32)
+        for _ in range(15):
+            e_v1.step(acts)
+            e_ref.step(acts)
+            assert np.array_equal(e_v1.states, e_ref.states)
+
+    # Unified step(active_mask=...) + drain_episodes() parity.
+    with AtariCEnv(game="breakout", num_envs=4, max_episode_steps=5, seed=3) as env:
+        env.reset(seed=3)
+        mask = np.array([1, 1, 0, 0], dtype=np.uint8)
+        for _ in range(6):
+            env.step(np.zeros(4, dtype=np.int32), active_mask=mask)
+        scores, envs = env.drain_episodes()
+        assert scores.dtype == np.float32 and envs.dtype == np.int32
+        assert scores.size == 2 and set(envs.tolist()) == {0, 1}
+        scores2, envs2 = env.drain_episodes()
+        assert scores2.size == 0 and envs2.size == 0
+
+        # configure() updates frameskip/horizon in-place for multi-phase continual schedules.
+        env.configure(frameskip=2, max_episode_steps=3)
+        assert env.frameskip == 2 and env.max_episode_steps == 3
+        env.switch_game("pong", seed=9)
+        for _ in range(3):
+            env.step(np.zeros(4, dtype=np.int32))
+        s3, e3 = env.drain_episodes()
+        assert s3.size == 4 and set(e3.tolist()) == {0, 1, 2, 3}

@@ -28,12 +28,6 @@ class MySubmission(Agent):
         # obs: uint8 (N, 12, 64, 64) | rewards: float32 (N,) | dones: int32 (N,)
         # dones codes: 0=running, 1=life_loss, 2=game_over, 3=truncated
         return self._rng.integers(0, self.spec.num_actions, size=obs.shape[0], dtype=np.int32)
-
-    def save(self, path: str) -> None:
-        pass
-
-    def load(self, path: str) -> None:
-        pass
 ```
 
 ### Submission Contract
@@ -43,6 +37,8 @@ class MySubmission(Agent):
 - **Standalone isolation**: Keep every submission self-contained in one file with zero imports from other submissions.
 - **Eval isolation**: Never mutate weights, optimizer states, replay buffers, or training counters when `eval_mode=True` (and accept arbitrary batch sizes `obs.shape[0]`).
 - **Strict kwargs**: Declare explicit typed `__init__` parameters (no `**kwargs` swallowing).
+- **Optional checkpoints**: `save(path)` and `load(path)` are optional fail-loud hooks (the base `Agent` raises `NotImplementedError`; callers check `agent_supports_checkpoints(agent)`).
+- **Polymorphic diagnostics**: `diagnostics(sample_obs)` accepts both CPU `np.ndarray` and GPU DLPack / `torch.Tensor` observations (capped consistently at `<= 64` rows).
 
 ## Tuning & Evaluating
 

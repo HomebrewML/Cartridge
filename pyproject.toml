@@ -36,11 +36,11 @@ dependencies = [
 
 [project.optional-dependencies]
 submissions = [
-    "torch>=2.6,<3.0",
+    "torch>=2.7,<3.0",
     "heavyball>=1.0",
 ]
 hpo = [
-    "torch>=2.6,<3.0",
+    "torch>=2.7,<3.0",
     "scipy>=1.14",
     "scikit-learn>=1.5",
     "optuna>=4.0",

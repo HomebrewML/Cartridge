@@ -32,24 +32,28 @@ class Phase:
 
     def __post_init__(self) -> None:
         resolve_game_id(self.game)
-        if self.steps < 1:
-            raise ValueError(f"Phase.steps must be >= 1, got {self.steps}")
+        if isinstance(self.steps, bool) or self.steps < 1:
+            raise ValueError(f"Phase.steps must be >= 1, got {self.steps!r}")
+        if isinstance(self.variant_id, bool) or self.variant_id not in (0, 1):
+            raise ValueError(f"Phase.variant_id must be 0 or 1, got {self.variant_id!r}")
         if self.obs_mode not in ("full", "partial"):
             raise ValueError(f"Invalid obs_mode={self.obs_mode!r}")
         if self.reward_mode not in ("dense", "episodic"):
             raise ValueError(f"Invalid reward_mode={self.reward_mode!r}")
-        if not (math.isfinite(float(self.sticky)) and 0.0 <= float(self.sticky) <= 1.0):
-            raise ValueError(f"Phase.sticky must be finite in [0.0, 1.0], got {self.sticky}")
-        if not (math.isfinite(float(self.speed_scale)) and float(self.speed_scale) > 0.0):
-            raise ValueError(f"Phase.speed_scale must be finite and > 0.0, got {self.speed_scale}")
-        if self.frameskip < 1:
-            raise ValueError(f"Phase.frameskip must be >= 1, got {self.frameskip}")
-        if self.seed_pool_size < 0:
-            raise ValueError(f"Phase.seed_pool_size must be >= 0, got {self.seed_pool_size}")
-        if self.max_episode_steps < 1:
-            raise ValueError(f"Phase.max_episode_steps must be >= 1, got {self.max_episode_steps}")
-        if self.max_steps_without_reward < 1:
-            raise ValueError(f"Phase.max_steps_without_reward must be >= 1, got {self.max_steps_without_reward}")
+        if isinstance(self.sticky, bool) or not (math.isfinite(float(self.sticky)) and 0.0 <= float(self.sticky) <= 1.0):
+            raise ValueError(f"Phase.sticky must be finite in [0.0, 1.0], got {self.sticky!r}")
+        if isinstance(self.speed_scale, bool) or not (
+            math.isfinite(float(self.speed_scale)) and 0.25 <= float(self.speed_scale) <= 4.0
+        ):
+            raise ValueError(f"Phase.speed_scale must be finite in [0.25, 4.0], got {self.speed_scale!r}")
+        if isinstance(self.frameskip, bool) or self.frameskip < 1:
+            raise ValueError(f"Phase.frameskip must be >= 1, got {self.frameskip!r}")
+        if isinstance(self.seed_pool_size, bool) or self.seed_pool_size < 0:
+            raise ValueError(f"Phase.seed_pool_size must be >= 0, got {self.seed_pool_size!r}")
+        if isinstance(self.max_episode_steps, bool) or self.max_episode_steps < 1:
+            raise ValueError(f"Phase.max_episode_steps must be >= 1, got {self.max_episode_steps!r}")
+        if isinstance(self.max_steps_without_reward, bool) or self.max_steps_without_reward < 1:
+            raise ValueError(f"Phase.max_steps_without_reward must be >= 1, got {self.max_steps_without_reward!r}")
 
     @property
     def key(self) -> str:
@@ -69,6 +73,8 @@ class Phase:
             tags.append(f"s{self.sticky:g}")
         if self.seed_pool_size > 0:
             tags.append(f"pool{self.seed_pool_size}")
+        if self.frameskip != 4:
+            tags.append(f"fs{self.frameskip}")
         return f"{self.game}:{':'.join(tags)}" if tags else self.game
 
     def reconfigure(self, **changes: Any) -> Phase:
@@ -170,8 +176,13 @@ class Schedule:
 
     def reconfigure(self, **changes: Any) -> Schedule:
         """Apply environment changes (e.g. `variant_id=1`, `speed_scale=1.25`, `obs_mode='partial'`) to every phase."""
+        had_default_eval = self.eval_games == _unique_phases(self.phases)
         new_phases = tuple(p.reconfigure(**changes) for p in self.phases)
-        return replace(self, phases=new_phases, eval_games=_unique_phases(new_phases))
+        return replace(
+            self,
+            phases=new_phases,
+            eval_games=_unique_phases(new_phases) if had_default_eval else self.eval_games,
+        )
 
     def with_steps(self, steps: int, *, eval_every: int | None = None) -> Schedule:
         """Override per-phase step count (and optionally `eval_every`)."""
@@ -243,11 +254,20 @@ class Schedule:
                 raise ValueError(f"rounds must be >= 1, got {rounds}")
             phases = raw_phases * rounds
         elif "games" in data:
-            phase_extras = {
-                k: data[k]
-                for k in ("variant_id", "speed_scale", "obs_mode", "reward_mode", "sticky", "seed_pool_size", "frameskip")
-                if k in data
-            }
+            keys = (
+                "variant_id",
+                "speed_scale",
+                "obs_mode",
+                "reward_mode",
+                "sticky",
+                "seed_pool_size",
+                "frameskip",
+                "max_episode_steps",
+                "max_steps_without_reward",
+            )
+            phase_extras = {k: data[k] for k in keys if k in data}
+            if "label" in data and len(data["games"]) == 1:
+                phase_extras["label"] = data["label"]
             raw_phases = tuple(Phase(game=g, steps=default_steps, **phase_extras) for g in data["games"])
             rounds = int(data.get("rounds", 1))
             if rounds < 1:

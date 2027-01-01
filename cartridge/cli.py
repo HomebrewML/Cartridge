@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from cartridge.agent import list_submissions
+from cartridge.agent import list_submissions, load_hparams_json, load_submission
+from cartridge.cuda_env import AtariCUDAEnv, has_cuda_engine, load_cuda_module
 from cartridge.env import NUM_ACTIONS, AtariCEnv, load_c_module
 from cartridge.games import GAME_LIST
 from cartridge.hpo import tune_submission
@@ -33,6 +36,25 @@ from cartridge.visual import save_gallery_figure, save_rollout_gif
 
 
 def _resolve_schedule(args: argparse.Namespace, *, apply_step_scale: bool = True) -> Schedule:
+    if args.benchmark and args.games:
+        raise SystemExit("Pass either --benchmark or --games, not both")
+    if args.rounds < 1:
+        raise SystemExit(f"--rounds must be >= 1, got {args.rounds}")
+    if args.steps is not None and args.steps <= 0:
+        raise SystemExit(f"--steps must be > 0, got {args.steps}")
+    if args.step_scale is not None and not (math.isfinite(args.step_scale) and args.step_scale > 0.0):
+        raise SystemExit(f"--step-scale must be finite and > 0, got {args.step_scale}")
+    if args.num_envs is not None and args.num_envs <= 0:
+        raise SystemExit(f"--num-envs must be > 0, got {args.num_envs}")
+    if args.eval_episodes is not None and args.eval_episodes < 0:
+        raise SystemExit(f"--eval-episodes must be >= 0, got {args.eval_episodes}")
+    if args.eval_every is not None and args.eval_every < 0:
+        raise SystemExit(f"--eval-every must be >= 0, got {args.eval_every}")
+    if args.workers < 0:
+        raise SystemExit(f"--workers must be >= 0, got {args.workers}")
+    if args.num_threads < 1:
+        raise SystemExit(f"--num-threads must be >= 1, got {args.num_threads}")
+
     if args.benchmark:
         sched = Schedule.load(args.benchmark)
     elif args.games:
@@ -74,22 +96,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         device=args.device,
         workers=args.workers,
         num_threads=args.num_threads,
-        eval_episodes=args.eval_episodes,
-        eval_every=args.eval_every,
-        num_envs=args.num_envs,
         save_checkpoints=args.checkpoints,
         resume=not args.no_resume,
     )
     out_dir = args.out_dir or f"results/{sched.name}"
     hp_map: dict[str, dict[str, Any]] = {}
     if args.hparams_dir:
-        from pathlib import Path
-
-        from cartridge.agent import load_submission
-
         hroot = Path(args.hparams_dir)
         for raw_spec in args.submissions:
-            loaded = load_submission(raw_spec)
+            loaded = load_submission(raw_spec, hparams_file=args.hparams)
             stem = raw_spec.split(":", 1)[0].split("/")[-1].removesuffix(".py")
             opt_slug = str(loaded.hparams.get("opt", "")).split(":")[-1].lower()
             cands = []
@@ -98,8 +113,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             cands.extend([hroot / stem / "best_hparams.json", hroot / f"{stem}.json"])
             for cand in cands:
                 if cand.is_file():
-                    data = json.loads(cand.read_text(encoding="utf-8"))
-                    hp_map[loaded.name] = dict(data["best_hparams"]) if "best_hparams" in data else dict(data)
+                    hp_map[loaded.name] = load_hparams_json(cand)
                     break
     runs = run_benchmark(
         args.submissions,
@@ -121,9 +135,6 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         device=args.device,
         workers=args.workers,
         num_threads=args.num_threads,
-        eval_episodes=args.eval_episodes,
-        eval_every=args.eval_every,
-        num_envs=args.num_envs,
         save_checkpoints=False,
         resume=True,
     )
@@ -145,12 +156,18 @@ def _cmd_tune(args: argparse.Namespace) -> int:
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
+    if args.suite and any((args.plot, args.diag_plot, args.canary_plot, args.canaries, args.diagnostics)):
+        raise SystemExit(
+            "--suite cannot be combined with --plot, --diag-plot, --canary-plot, --canaries, or --diagnostics"
+        )
+    if args.forest_plot and not args.suite:
+        raise SystemExit("--forest-plot requires --suite")
     if args.suite:
         benches = [b.strip() for b in args.benchmarks.split(",") if b.strip()] if args.benchmarks else None
         suite = load_suite(args.results_dir, benchmarks=benches)
         print(format_suite_summary(suite, compare=args.compare, fmt=args.format))
         if args.forest_plot:
-            out = plot_suite_forest(suite, args.forest_plot, compare=args.compare or "ppo")
+            out = plot_suite_forest(suite, args.forest_plot, compare=args.compare)
             print(f"\nSaved aggregate forest figure: {out}")
         return 0
     runs = load_results(args.results_dir)
@@ -172,6 +189,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
+    if args.gallery and (args.game or args.out):
+        raise SystemExit("--gallery cannot be combined with --game or --out")
     if args.gallery:
         out = save_gallery_figure(args.gallery, scale=args.scale, seed=args.seed)
         print(f"Saved 17-game RGB gallery: {out}")
@@ -198,21 +217,51 @@ def _cmd_render(args: argparse.Namespace) -> int:
 def _cmd_bench(args: argparse.Namespace) -> int:
     sizes = [int(x) for x in args.env_sizes.split(",") if x.strip()]
     rng = np.random.default_rng(0)
-    print(f"| {'Envs':>6s} | {'Game':14s} | {'Obs Shape':14s} | {'Steps/s':>12s} | {'Frames/s':>12s} |")
-    print("|---:|---|---|---:|---:|")
+    dev = str(args.device).strip()
+    if dev == "auto":
+        dev = "cuda:0" if has_cuda_engine() else "cpu"
+    use_cuda = dev.startswith("cuda")
+    if use_cuda and not has_cuda_engine():
+        raise SystemExit(f"CUDA device {dev!r} requested but cartridge._atari_cuda or CUDA GPU is unavailable")
+
+    print(f"| {'Envs':>6s} | {'Engine':14s} | {'Game':14s} | {'Obs Shape':14s} | {'Steps/s':>12s} | {'Frames/s':>12s} |")
+    print("|---:|---|---|---|---:|---:|")
     for n in sizes:
-        with AtariCEnv(game=args.game, num_envs=n, frameskip=4, frame_stack=4, num_threads=args.num_threads) as env:
-            env.reset(seed=0)
-            acts = rng.integers(0, NUM_ACTIONS, size=n, dtype=np.int32)
-            for _ in range(10):
-                env.step(acts)
-            t0 = time.perf_counter()
-            for _ in range(args.ticks):
-                env.step(acts)
-            dt = time.perf_counter() - t0
-            sps = (args.ticks * n) / max(dt, 1e-6)
-            fps = sps * 4.0
-            print(f"| {n:6d} | {args.game:14s} | {env.obs_shape!s:14s} | {sps:12,.0f} | {fps:12,.0f} |")
+        if use_cuda:
+            with AtariCUDAEnv(
+                game=args.game,
+                num_envs=n,
+                frameskip=4,
+                frame_stack=4,
+                obs_format="none" if args.no_render else "nhwc_bf16",
+                device=dev,
+            ) as env:
+                env.reset(seed=0)
+                dt = env.bench_run(ticks=args.ticks, render=not args.no_render)
+                sps = (args.ticks * n) / max(dt, 1e-6)
+                lbl = "cuda:none" if args.no_render else f"cuda:{env.obs_format}"
+                obs_shape = "none" if env.obs_format == "none" else str(env.raw_obs_shape)
+                print(f"| {n:6d} | {lbl:14s} | {args.game:14s} | {obs_shape:14s} | {sps:12,.0f} | {sps * 4.0:12,.0f} |")
+        else:
+            mode = "state" if args.no_render else "rgb_stack"
+            with AtariCEnv(
+                game=args.game,
+                num_envs=n,
+                frameskip=4,
+                frame_stack=4,
+                num_threads=args.num_threads,
+                render_mode=mode,
+            ) as env:
+                env.reset(seed=0)
+                acts = rng.integers(0, NUM_ACTIONS, size=n, dtype=np.int32)
+                for _ in range(10):
+                    env.step(acts)
+                t0 = time.perf_counter()
+                for _ in range(args.ticks):
+                    env.step(acts)
+                dt = time.perf_counter() - t0
+                sps = (args.ticks * n) / max(dt, 1e-6)
+                print(f"| {n:6d} | {'cpu:' + mode:14s} | {args.game:14s} | {env.obs_shape!s:14s} | {sps:12,.0f} | {sps * 4.0:12,.0f} |")
     return 0
 
 
@@ -224,10 +273,18 @@ def _cmd_doctor(_: argparse.Namespace) -> int:
     with AtariCEnv(game="breakout", num_envs=8, frame_stack=4) as env:
         obs, _ = env.reset(seed=0)
         assert obs.shape == (8, 12, 64, 64) and obs.dtype == np.uint8
+        assert env.states.shape == (8, nbytes)
         env.step(np.zeros(8, dtype=np.int32))
         env.switch_game("pong", seed=1)
         env.step(np.zeros(8, dtype=np.int32))
     print(f"cartridge C11 engine: OK ({n_games} games, RGB {rgb}, state={nbytes}B, 18 actions)")
+    cu = load_cuda_module()
+    if cu is None:
+        print("cartridge CUDA engine: not built (install with nvcc available to enable GPU-resident engine)")
+    else:
+        n_gpu = int(cu.cuda_device_count())
+        status = f"OK ({n_gpu} CUDA device(s), state={int(cu.state_nbytes())}B)" if n_gpu > 0 else "built, 0 GPUs visible"
+        print(f"cartridge CUDA engine: {status}")
     print(f"games ({len(GAME_LIST)}): {', '.join(GAME_LIST)}")
     print(f"benchmarks: {', '.join(list_benchmarks()) or '(none)'}")
     print(f"submissions: {', '.join(list_submissions()) or '(none)'}")
@@ -245,7 +302,7 @@ def _add_schedule_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--eval-episodes", type=int, default=None, help="Episodes per game at each eval checkpoint")
     p.add_argument("--num-envs", type=int, default=None, help="Vectorized env count")
     p.add_argument("--device", default="cpu", help="Device or comma-separated devices (e.g. cuda:0,cuda:1)")
-    p.add_argument("--workers", type=int, default=1, help="Parallel worker processes")
+    p.add_argument("--workers", type=int, default=0, help="Parallel worker processes (0 = auto: 1 on CPU, up to 4/GPU on CUDA)")
     p.add_argument("--num-threads", type=int, default=1, help="OpenMP threads per worker")
 
 
@@ -300,11 +357,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--title", default=None)
     p_ren.add_argument("--out", default=None, help="Output GIF path")
 
-    p_ben = sub.add_parser("bench", help="Benchmark pure-C11 RGB throughput across vector sizes")
+    p_ben = sub.add_parser("bench", help="Benchmark C11 / CUDA engine throughput across vector sizes")
     p_ben.add_argument("--game", default="breakout")
     p_ben.add_argument("--env-sizes", default="1,64,256,1024")
     p_ben.add_argument("--ticks", type=int, default=200)
     p_ben.add_argument("--num-threads", type=int, default=1)
+    p_ben.add_argument("--device", default="auto", help="auto | cpu | cuda:0")
+    p_ben.add_argument("--no-render", action="store_true", help="Physics-only benchmark (skip RGB rasterizer)")
 
     sub.add_parser("doctor", help="Verify C11 RGB engine health and list games, benchmarks, submissions")
     return ap

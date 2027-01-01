@@ -12,6 +12,7 @@ from cartridge import EnvSpec, RunConfig, Schedule, list_submissions, load_submi
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_SUBMISSIONS = [
+    "compute_dqn",
     "dqn",
     "dqn_reservoir",
     "impala",
@@ -98,7 +99,7 @@ def test_all_submissions_run_continuous_eval_and_checkpoint(sub_name: str, tmp_p
             fast_hp.update({"sp_interval": 2})
     elif sub_name == "impala":
         fast_hp = {"hidden_size": 32, "rollout_steps": 4, "update_epochs": 2, "num_minibatches": 2}
-    elif sub_name.startswith(("dqn", "sac", "rainbow")):
+    elif sub_name.startswith(("compute_dqn", "dqn", "sac", "rainbow")):
         fast_hp = {
             "hidden_size": 32,
             "buffer_size": 256,
@@ -117,7 +118,7 @@ def test_all_submissions_run_continuous_eval_and_checkpoint(sub_name: str, tmp_p
         elif sub_name == "rainbow_redo":
             fast_hp.update({"n_step": 2, "redo_interval": 2, "redo_tau": 0.5})
 
-    cfg = RunConfig(device="cpu", eval_episodes=2, save_checkpoints=True)
+    cfg = RunConfig(device="cpu", save_checkpoints=True)
     trace = run_once(
         sub_name,
         sched,
@@ -153,6 +154,10 @@ def test_all_submissions_run_continuous_eval_and_checkpoint(sub_name: str, tmp_p
             assert last_diag.get("reservoir_size", 0.0) >= 16.0
         elif sub_name == "rainbow_redo":
             assert "redo_recycled" in last_diag
+        elif sub_name == "compute_dqn":
+            assert 1.0 <= last_diag.get("eval_mean_option_len", 0.0) <= 16.0
+            assert last_diag.get("eval_decision_hz", 0.0) > 0.0
+            assert "eval_opt_len_entropy" in last_diag
         # Verify checkpoint save & reload reproduces deterministic logits/Q-values.
         ckpt = trace.phases[-1].checkpoint
         assert ckpt and Path(ckpt).is_file()
@@ -168,7 +173,7 @@ def test_all_submissions_run_continuous_eval_and_checkpoint(sub_name: str, tmp_p
 def test_heavyball_optimizer_option_works_on_ppo() -> None:
     loaded = load_submission("ppo:opt=hb:SOAP,hidden_size=32,rollout_steps=4,update_epochs=1,num_minibatches=2")
     sched = Schedule.from_games(["breakout"], steps=32, eval_every=32, eval_episodes=2, num_envs=4)
-    trace = run_once(loaded, sched, seed=3, config=RunConfig(device="cpu", eval_episodes=2))
+    trace = run_once(loaded, sched, seed=3, config=RunConfig(device="cpu"))
     assert trace.eval_points[-1].diagnostics["updates"] >= 1.0
 
 
@@ -196,7 +201,7 @@ def test_layernorm_ablation_toggle_works_on_ppo_and_sac() -> None:
         "ppo:use_layernorm=False,hidden_size=16,rollout_steps=4,update_epochs=1,num_minibatches=2",
         "sac:use_layernorm=False,hidden_size=16,buffer_size=256,batch_size=16,learning_starts=16,grad_steps=1",
     ):
-        tr = run_once(spec_str, sched, seed=1, config=RunConfig(device="cpu", eval_episodes=1))
+        tr = run_once(spec_str, sched, seed=1, config=RunConfig(device="cpu"))
         assert tr.eval_points[-1].diagnostics["updates"] >= 1.0
 
 
@@ -221,3 +226,147 @@ def test_optimizer_aware_search_space_hook() -> None:
     assert adam_sp["lr"]["high"] == pytest.approx(1.2e-3)
     assert sgdm_sp["lr"]["high"] >= 0.1
     assert muon_sp["lr"]["high"] >= 0.01
+
+
+def test_removed_surfaces_checkpoints_and_estimate_cost(tmp_path: Path) -> None:
+    from cartridge import agent_supports_checkpoints
+
+    for py_dir in (ROOT / "cartridge", ROOT / "submissions"):
+        for py_file in sorted(py_dir.glob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            assert "diagnostics_gpu" not in src, f"Stale diagnostics_gpu in {py_file}"
+            assert "stateless_eval" not in src, f"Stale stateless_eval in {py_file}"
+
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=4, total_steps=64, seed=0, device="cpu")
+    rand_ag = load_submission("random").cls(spec)
+    assert not agent_supports_checkpoints(rand_ag)
+    assert rand_ag.preferred_obs_format == "none"
+    with pytest.raises(NotImplementedError):
+        rand_ag.save(str(tmp_path / "r.pt"))
+    with pytest.raises(NotImplementedError):
+        rand_ag.load(str(tmp_path / "r.pt"))
+
+    sched = Schedule.from_games(["breakout"], steps=16, eval_every=16, eval_episodes=1, num_envs=2)
+    tr = run_once("random", sched, seed=1, config=RunConfig(save_checkpoints=True), checkpoint_dir=tmp_path / "ckpts")
+    assert tr.phases[-1].checkpoint == ""
+
+    ppo_cls = load_submission("ppo").cls
+    assert ppo_cls.estimate_cost({"opt": "hb:SOAP"}) == pytest.approx(ppo_cls.cost_weight * 1.4)
+    assert ppo_cls.estimate_cost({"opt": "adamw"}) == pytest.approx(ppo_cls.cost_weight)
+
+
+def test_unified_diagnostics_cpu_tensor_and_cap_parity() -> None:
+    import torch
+
+    rng = np.random.default_rng(7)
+    obs_u8 = rng.integers(0, 256, size=(80, 12, 64, 64), dtype=np.uint8)
+    obs_nchw_f = torch.from_numpy(obs_u8).float().div_(255.0)
+    obs_nhwc_f = obs_nchw_f.permute(0, 2, 3, 1).contiguous()
+    for name in ("ppo", "sac", "rainbow"):
+        loaded = load_submission(name)
+        spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=8, total_steps=64, seed=5, device="cpu")
+        hp = {"hidden_size": 32}
+        if name == "ppo":
+            hp.update({"rollout_steps": 4, "num_minibatches": 2})
+        else:
+            hp.update({"buffer_size": 256, "batch_size": 16, "learning_starts": 16})
+        ag = loaded.cls(spec, **hp)
+        d_np80 = ag.diagnostics(obs_u8)
+        d_np64 = ag.diagnostics(obs_u8[:64])
+        d_nchw = ag.diagnostics(obs_nchw_f)
+        d_nhwc = ag.diagnostics(obs_nhwc_f)
+        assert d_np80["feature_rank"] == pytest.approx(d_np64["feature_rank"], abs=1e-5)
+        assert d_nchw["feature_rank"] == pytest.approx(d_np64["feature_rank"], abs=1e-4)
+        assert d_nhwc["feature_rank"] == pytest.approx(d_np64["feature_rank"], abs=1e-4)
+        d_one = ag.diagnostics(obs_u8[:1])
+        assert "feature_rank" not in d_one and "dormant_frac" not in d_one
+        assert "updates" in d_one
+
+
+def test_ppo_ewc_redo_preserves_nondormant_anchors_and_rainbow_redo_saves_counter(tmp_path: Path) -> None:
+    import torch
+
+    loaded = load_submission("ppo_ewc_redo")
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=4, total_steps=64, seed=3, device="cpu")
+    ag = loaded.cls(
+        spec, hidden_size=32, rollout_steps=4, update_epochs=1, num_minibatches=2, ewc_interval=1, redo_interval=1, redo_tau=0.25
+    )
+    x = torch.randn(16, 12, 64, 64)
+    a = torch.randint(0, 18, (16,))
+    ag._consolidate_online_x(x, a)
+    with torch.no_grad():
+        for p in ag.net.parameters():
+            p.add_(0.05)
+    anchor_before = {k: v.clone() for k, v in ag._anchor.items()}
+    with torch.no_grad():
+        ag.net.fc.weight[:4].zero_()
+        ag.net.fc.bias[:4].zero_()
+    ag._redo_recycle_x(x)
+    assert float((ag._anchor["conv.0.weight"] - anchor_before["conv.0.weight"]).abs().max().item()) == 0.0
+    assert float((ag._anchor["fc.weight"][4:] - anchor_before["fc.weight"][4:]).abs().max().item()) == 0.0
+
+    rb_loaded = load_submission("rainbow_redo")
+    rb_spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=4, total_steps=64, seed=1, device="cpu")
+    rb = rb_loaded.cls(rb_spec, hidden_size=32, buffer_size=256, batch_size=16, learning_starts=16, n_step=2)
+    rb.redo_recycled = 17
+    ckpt = tmp_path / "rb_redo.pt"
+    rb.save(str(ckpt))
+    rb2 = rb_loaded.cls(rb_spec, hidden_size=32, buffer_size=256, batch_size=16, learning_starts=16, n_step=2)
+    rb2.load(str(ckpt))
+    assert rb2.redo_recycled == 17
+
+
+def test_vitter_last_write_wins_dedup_and_clear_validation() -> None:
+    import torch
+
+    trash = torch.tensor(50, dtype=torch.int64)
+    slots = torch.tensor([5, 12, 5, 50, 12, 7, 50, 5], dtype=torch.int64)
+    eq = slots.unsqueeze(1) == slots.unsqueeze(0)
+    dedup = torch.where(torch.triu(eq, diagonal=1).any(dim=1), trash, slots)
+    assert dedup.tolist() == [50, 50, 50, 50, 12, 7, 50, 5]
+    active = dedup[dedup < 50]
+    assert active.numel() == int(torch.unique(active).numel())
+
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=4, total_steps=64, seed=0, device="cpu")
+    rb_mod = load_submission("rainbow_clear")
+    rb = rb_mod.cls(spec, hidden_size=32, buffer_size=256, reservoir_size=256, batch_size=16, learning_starts=16, kl_coef=0.0)
+    assert "buffer_size" in rb.diagnostics()
+    assert "fifo_size" in rb.diagnostics()
+    assert "reservoir_size" in rb.diagnostics()
+    with pytest.raises(ValueError, match="mode"):
+        import importlib
+        mod = importlib.import_module(rb_mod.cls.__module__)
+        mod._NStepBuffer(128, (12, 64, 64), 18, "invalid")
+
+
+def test_compute_dqn_options_isolation_and_telemetry() -> None:
+    loaded = load_submission("compute_dqn:option_lengths=1-2-4-8-16,delib_cost=0.01")
+    assert loaded.hparams["option_lengths"] == "1-2-4-8-16"
+    assert loaded.hparams["delib_cost"] == pytest.approx(0.01)
+    assert len(loaded.search_space) >= 4
+
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=4, total_steps=128, seed=7, device="cpu")
+    ag = loaded.cls(spec, option_lengths="1-2-4-8-16", delib_cost=0.01, learning_starts=16, batch_size=16)
+    obs = np.zeros((4, 12, 64, 64), dtype=np.uint8)
+    rew = np.zeros(4, dtype=np.float32)
+    dones = np.zeros(4, dtype=np.int32)
+    ag.act(obs, rew, dones, eval_mode=False)
+    rep_before = ag._cpu_repeat_left.copy()
+    dec_before = ag._decisions_total
+    ag.act(obs, rew, np.full(4, 3, dtype=np.int32), eval_mode=True)
+    ag.act(obs, rew, dones, eval_mode=True)
+    assert np.array_equal(ag._cpu_repeat_left, rep_before)
+    assert ag._decisions_total == dec_before
+
+    sched = Schedule.from_games(["breakout"], steps=128, eval_every=64, eval_episodes=2, num_envs=4)
+    tr = run_once(
+        "compute_dqn",
+        sched,
+        seed=5,
+        hparams={"option_lengths": "4", "delib_cost": 0.0, "learning_starts": 16, "batch_size": 16, "decisions_per_update": 8},
+        config=RunConfig(device="cpu"),
+    )
+    diag = tr.eval_points[-1].diagnostics
+    assert diag["updates"] >= 1.0
+    assert diag["eval_p_len_4"] == pytest.approx(1.0)
+    assert diag["eval_mean_option_len"] > 1.0

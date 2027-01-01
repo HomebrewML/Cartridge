@@ -36,45 +36,50 @@ typedef struct ThemePalette {
     RgbColor fog;
 } ThemePalette;
 
-static const ThemePalette PALETTE_CLASSIC = {
-    .bg          = {  8,  10,  22},
-    .bg_alt      = { 16,  22,  42},
-    .wall        = { 54,  84, 152},
-    .wall_hi     = {104, 152, 232},
-    .player      = { 46, 224, 255},
-    .player_core = {230, 255, 255},
-    .enemy       = {255,  72,  92},
-    .enemy2      = {255, 138,  48},
-    .collectible = {255, 214,  64},
-    .friendly    = { 56, 232, 136},
-    .bullet_p    = {238, 255, 180},
-    .bullet_e    = {255,  88, 216},
-    .hud_bg      = { 18,  20,  36},
-    .hud_fg      = {220, 235, 255},
-    .hud_accent  = { 72, 212, 168},
-    .fog         = {  4,   5,  10},
+ATARI_CONST ThemePalette PALETTE_CLASSIC = {
+    {  8,  10,  22}, /* bg */
+    { 16,  22,  42}, /* bg_alt */
+    { 54,  84, 152}, /* wall */
+    {104, 152, 232}, /* wall_hi */
+    { 46, 224, 255}, /* player */
+    {230, 255, 255}, /* player_core */
+    {255,  72,  92}, /* enemy */
+    {255, 138,  48}, /* enemy2 */
+    {255, 214,  64}, /* collectible */
+    { 56, 232, 136}, /* friendly */
+    {238, 255, 180}, /* bullet_p */
+    {255,  88, 216}, /* bullet_e */
+    { 18,  20,  36}, /* hud_bg */
+    {220, 235, 255}, /* hud_fg */
+    { 72, 212, 168}, /* hud_accent */
+    {  4,   5,  10}  /* fog */
 };
 
-static const ThemePalette PALETTE_SOLAR = {
-    .bg          = { 24,  10,  16},
-    .bg_alt      = { 42,  18,  26},
-    .wall        = {166,  92,  44},
-    .wall_hi     = {238, 164,  76},
-    .player      = { 96, 248, 210},
-    .player_core = {240, 255, 244},
-    .enemy       = {255,  56, 176},
-    .enemy2      = {255, 196,  42},
-    .collectible = {255, 244, 112},
-    .friendly    = {112, 188, 255},
-    .bullet_p    = {255, 255, 200},
-    .bullet_e    = {255,  72,  72},
-    .hud_bg      = { 36,  14,  22},
-    .hud_fg      = {255, 232, 200},
-    .hud_accent  = {255, 164,  64},
-    .fog         = { 10,   4,   8},
+ATARI_CONST ThemePalette PALETTE_SOLAR = {
+    { 24,  10,  16}, /* bg */
+    { 42,  18,  26}, /* bg_alt */
+    {166,  92,  44}, /* wall */
+    {238, 164,  76}, /* wall_hi */
+    { 96, 248, 210}, /* player */
+    {240, 255, 244}, /* player_core */
+    {255,  56, 176}, /* enemy */
+    {255, 196,  42}, /* enemy2 */
+    {255, 244, 112}, /* collectible */
+    {112, 188, 255}, /* friendly */
+    {255, 255, 200}, /* bullet_p */
+    {255,  72,  72}, /* bullet_e */
+    { 36,  14,  22}, /* hud_bg */
+    {255, 232, 200}, /* hud_fg */
+    {255, 164,  64}, /* hud_accent */
+    { 10,   4,   8}  /* fog */
 };
 
-static inline void rgb_px(uint8_t* fb, int x, int y, RgbColor c) {
+ATARI_DEV static inline RgbColor make_rgb(uint8_t r, uint8_t g, uint8_t b) {
+    RgbColor c = {r, g, b};
+    return c;
+}
+
+ATARI_DEV static inline void rgb_px(uint8_t* fb, int x, int y, RgbColor c) {
     if ((unsigned)x >= RGB_W || (unsigned)y >= RGB_H) return;
     size_t idx = ((size_t)y * RGB_W + (size_t)x) * 3u;
     fb[idx + 0] = c.r;
@@ -82,15 +87,7 @@ static inline void rgb_px(uint8_t* fb, int x, int y, RgbColor c) {
     fb[idx + 2] = c.b;
 }
 
-static inline void rgb_clear(uint8_t* fb, RgbColor c) {
-    for (int i = 0; i < RGB_H * RGB_W; i++) {
-        fb[i * 3 + 0] = c.r;
-        fb[i * 3 + 1] = c.g;
-        fb[i * 3 + 2] = c.b;
-    }
-}
-
-static inline void rgb_rect(uint8_t* fb, int x, int y, int w, int h, RgbColor c) {
+ATARI_DEV static inline void rgb_rect(uint8_t* fb, int x, int y, int w, int h, RgbColor c) {
     if (w <= 0 || h <= 0) return;
     int x0 = clampi(x, 0, RGB_W);
     int y0 = clampi(y, 0, RGB_H);
@@ -107,7 +104,7 @@ static inline void rgb_rect(uint8_t* fb, int x, int y, int w, int h, RgbColor c)
     }
 }
 
-static inline void rgb_rect_outline(uint8_t* fb, int x, int y, int w, int h, RgbColor c) {
+ATARI_DEV static inline void rgb_rect_outline(uint8_t* fb, int x, int y, int w, int h, RgbColor c) {
     if (w <= 0 || h <= 0) return;
     rgb_rect(fb, x, y, w, 1, c);
     rgb_rect(fb, x, y + h - 1, w, 1, c);
@@ -115,18 +112,18 @@ static inline void rgb_rect_outline(uint8_t* fb, int x, int y, int w, int h, Rgb
     rgb_rect(fb, x + w - 1, y, 1, h, c);
 }
 
-static inline void rgb_hline(uint8_t* fb, int x0, int x1, int y, RgbColor c) {
+ATARI_DEV static inline void rgb_hline(uint8_t* fb, int x0, int x1, int y, RgbColor c) {
     if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
     rgb_rect(fb, x0, y, x1 - x0 + 1, 1, c);
 }
 
-static inline void rgb_vline(uint8_t* fb, int x, int y0, int y1, RgbColor c) {
+ATARI_DEV static inline void rgb_vline(uint8_t* fb, int x, int y0, int y1, RgbColor c) {
     if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
     rgb_rect(fb, x, y0, 1, y1 - y0 + 1, c);
 }
 
 /* Draw a 5x5 sprite centered at (cx, cy); bit 24 is top-left, bit 0 is bottom-right. */
-static inline void rgb_sprite5x5(uint8_t* fb, int cx, int cy, uint32_t mask, RgbColor c) {
+ATARI_DEV static inline void rgb_sprite5x5(uint8_t* fb, int cx, int cy, uint32_t mask, RgbColor c) {
     int x0 = cx - 2;
     int y0 = cy - 2;
     for (int r = 0; r < 5; r++) {
@@ -138,24 +135,24 @@ static inline void rgb_sprite5x5(uint8_t* fb, int cx, int cy, uint32_t mask, Rgb
     }
 }
 
-static inline RgbColor rgb_lerp(RgbColor a, RgbColor b, float t) {
+ATARI_DEV static inline RgbColor rgb_lerp(RgbColor a, RgbColor b, float t) {
     t = clampf(t, 0.0f, 1.0f);
-    return (RgbColor){
+    return make_rgb(
         (uint8_t)(a.r + (b.r - a.r) * t),
         (uint8_t)(a.g + (b.g - a.g) * t),
-        (uint8_t)(a.b + (b.b - a.b) * t),
-    };
+        (uint8_t)(a.b + (b.b - a.b) * t)
+    );
 }
 
-static inline RgbColor rgb_scale(RgbColor c, float s) {
-    return (RgbColor){
+ATARI_DEV static inline RgbColor rgb_scale(RgbColor c, float s) {
+    return make_rgb(
         (uint8_t)clampi((int)(c.r * s), 0, 255),
         (uint8_t)clampi((int)(c.g * s), 0, 255),
-        (uint8_t)clampi((int)(c.b * s), 0, 255),
-    };
+        (uint8_t)clampi((int)(c.b * s), 0, 255)
+    );
 }
 
-static void rgb_draw_hud(uint8_t* fb, const AtariEnvState* s, const ThemePalette* p, float bar_frac, RgbColor bar_col) {
+ATARI_DEV static void rgb_draw_hud(uint8_t* fb, const AtariEnvState* s, const ThemePalette* p, float bar_frac, RgbColor bar_col) {
     rgb_rect(fb, 0, 0, RGB_W, 5, p->hud_bg);
     rgb_hline(fb, 0, RGB_W - 1, 4, p->wall);
     int lives = clampi(s->lives, 0, 6);
@@ -169,51 +166,63 @@ static void rgb_draw_hud(uint8_t* fb, const AtariEnvState* s, const ThemePalette
     if (fill > 0) rgb_rect(fb, bx, 1, fill, 2, bar_col);
 }
 
-static void rgb_apply_fog(uint8_t* fb, int cx, int cy, const ThemePalette* p) {
-    const int r2_inner = 16 * 16;
-    const int r2_outer = 21 * 21;
+/* Single-source POMDP circular fog-of-war pixel blender (shared by CPU and CUDA). */
+ATARI_DEV static inline void fog_pixel(
+    int x,
+    int y,
+    int cx,
+    int cy,
+    const ThemePalette* p,
+    uint8_t* r,
+    uint8_t* g,
+    uint8_t* b
+) {
+    if (y < 5) return;
+    int dx = x - cx;
+    int dy = y - cy;
+    int d2 = dx * dx + dy * dy;
+    if (d2 >= 441) {
+        *r = p->fog.r;
+        *g = p->fog.g;
+        *b = p->fog.b;
+    } else if (d2 > 256) {
+        float t = (float)(d2 - 256) * (1.0f / 185.0f);
+        float keep = 1.0f - 0.85f * t;
+        float inv_k = 1.0f - keep;
+        *r = (uint8_t)(*r * keep + p->fog.r * inv_k);
+        *g = (uint8_t)(*g * keep + p->fog.g * inv_k);
+        *b = (uint8_t)(*b * keep + p->fog.b * inv_k);
+    }
+}
+
+ATARI_DEV static void rgb_apply_fog(uint8_t* fb, int cx, int cy, const ThemePalette* p) {
     for (int y = 5; y < RGB_H; y++) {
-        int dy = y - cy;
         size_t row = (size_t)y * RGB_W * 3u;
         for (int x = 0; x < RGB_W; x++) {
-            int dx = x - cx;
-            int d2 = dx * dx + dy * dy;
-            if (d2 >= r2_outer) {
-                size_t idx = row + (size_t)x * 3u;
-                fb[idx + 0] = p->fog.r;
-                fb[idx + 1] = p->fog.g;
-                fb[idx + 2] = p->fog.b;
-            } else if (d2 > r2_inner) {
-                float t = (float)(d2 - r2_inner) / (float)(r2_outer - r2_inner);
-                float keep = 1.0f - 0.85f * t;
-                size_t idx = row + (size_t)x * 3u;
-                fb[idx + 0] = (uint8_t)(fb[idx + 0] * keep + p->fog.r * (1.0f - keep));
-                fb[idx + 1] = (uint8_t)(fb[idx + 1] * keep + p->fog.g * (1.0f - keep));
-                fb[idx + 2] = (uint8_t)(fb[idx + 2] * keep + p->fog.b * (1.0f - keep));
-            }
+            size_t idx = row + (size_t)x * 3u;
+            fog_pixel(x, y, cx, cy, p, &fb[idx + 0], &fb[idx + 1], &fb[idx + 2]);
         }
     }
 }
 
-static inline int px_norm_x(float x) { return clampi((int)(x * 62.0f) + 1, 1, 62); }
-static inline int px_norm_y(float y) { return clampi(5 + (int)(y * 57.0f), 5, 62); }
+ATARI_DEV static inline int px_norm_x(float x) { return clampi((int)(x * 62.0f) + 1, 1, 62); }
+ATARI_DEV static inline int px_norm_y(float y) { return clampi(5 + (int)(y * 57.0f), 5, 62); }
 
 /* Pack 5 rows of 5-bit pixel masks (MSB = top-left pixel). */
 #define S5(a,b,c,d,e) (((uint32_t)(a)<<20)|((uint32_t)(b)<<15)|((uint32_t)(c)<<10)|((uint32_t)(d)<<5)|(uint32_t)(e))
 
-static void render_breakout(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_breakout(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const BreakoutState* b = &s->g.breakout;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)b->bricks_left / 108.0f, p->collectible);
     /* Side walls */
     rgb_vline(fb, 0, 5, 63, p->wall);
     rgb_vline(fb, 63, 5, 63, p->wall);
     rgb_hline(fb, 0, 63, 5, p->wall_hi);
-    static const RgbColor row_c0[6] = {
+    ATARI_LOCAL_CONST RgbColor row_c0[6] = {
         {255, 72, 92}, {255, 132, 48}, {255, 198, 48},
         {96, 224, 96}, {56, 188, 255}, {148, 112, 255},
     };
-    static const RgbColor row_c1[6] = {
+    ATARI_LOCAL_CONST RgbColor row_c1[6] = {
         {255, 64, 176}, {255, 112, 96}, {255, 224, 80},
         {112, 232, 200}, {84, 168, 255}, {212, 128, 255},
     };
@@ -237,9 +246,8 @@ static void render_breakout(const AtariEnvState* s, uint8_t* fb, const ThemePale
     *out_py = 56;
 }
 
-static void render_space_invaders(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_space_invaders(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const SpaceInvadersState* si = &s->g.space_invaders;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)si->aliens_left / 36.0f, p->enemy2);
     /* Starfield dots */
     for (int k = 0; k < 12; k++) {
@@ -283,9 +291,8 @@ static void render_space_invaders(const AtariEnvState* s, uint8_t* fb, const The
     *out_py = 56;
 }
 
-static void render_ms_pacman(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_ms_pacman(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const MsPacmanState* m = &s->g.ms_pacman;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)m->pellets_left / 120.0f, p->collectible);
     int ox = 6, oy = 8;
     for (int r = 0; r < 15; r++) {
@@ -321,7 +328,7 @@ static void render_ms_pacman(const AtariEnvState* s, uint8_t* fb, const ThemePal
     *out_py = py;
 }
 
-static void render_seaquest(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_seaquest(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const SeaquestState* q = &s->g.seaquest;
     for (int y = 5; y < 64; y++) {
         float t = (float)(y - 5) / 59.0f;
@@ -364,9 +371,8 @@ static void render_seaquest(const AtariEnvState* s, uint8_t* fb, const ThemePale
     *out_py = py;
 }
 
-static void render_qbert(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_qbert(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const QBertState* q = &s->g.qbert;
-    rgb_clear(fb, p->bg);
     int done_c = 0;
     for (int i = 0; i < 21; i++) done_c += (q->cubes[i] >= q->target_color);
     rgb_draw_hud(fb, s, p, (float)done_c / 21.0f, p->collectible);
@@ -407,9 +413,8 @@ static void render_qbert(const AtariEnvState* s, uint8_t* fb, const ThemePalette
     *out_py = py;
 }
 
-static void render_asterix(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_asterix(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const AsterixState* a = &s->g.asterix;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)a->items_eaten / 12.0f, p->collectible);
     for (int lane = 0; lane < 8; lane++) {
         int ly = 7 + lane * 7;
@@ -434,9 +439,8 @@ static void render_asterix(const AtariEnvState* s, uint8_t* fb, const ThemePalet
     *out_py = py;
 }
 
-static void render_centipede(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_centipede(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const CentipedeState* c = &s->g.centipede;
-    rgb_clear(fb, p->bg);
     int alive = 0;
     for (int i = 0; i < 12; i++) alive += c->seg_alive[i];
     rgb_draw_hud(fb, s, p, (float)alive / 12.0f, p->friendly);
@@ -471,9 +475,8 @@ static void render_centipede(const AtariEnvState* s, uint8_t* fb, const ThemePal
     *out_py = py;
 }
 
-static void render_demon_attack(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_demon_attack(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const DemonAttackState* d = &s->g.demon_attack;
-    rgb_clear(fb, p->bg);
     int act = 0;
     for (int i = 0; i < 10; i++) act += (d->d_type[i] > 0);
     rgb_draw_hud(fb, s, p, (float)act / 10.0f, p->enemy);
@@ -499,9 +502,8 @@ static void render_demon_attack(const AtariEnvState* s, uint8_t* fb, const Theme
     *out_py = 56;
 }
 
-static void render_berzerk(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_berzerk(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const BerzerkState* b = &s->g.berzerk;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)b->robots_left / 6.0f, p->enemy);
     const int ox = 4, oy = 7, cw = 5, ch = 6;
     for (int r = 0; r < 9; r++) {
@@ -539,9 +541,8 @@ static void render_berzerk(const AtariEnvState* s, uint8_t* fb, const ThemePalet
     *out_py = py;
 }
 
-static void render_bank_heist(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_bank_heist(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const BankHeistState* b = &s->g.bank_heist;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)b->fuel / (float)clampi(b->max_fuel, 1, 1000), p->hud_accent);
     const int ox = 2, oy = 7, cw = 5, ch = 5;
     for (int r = 0; r < 10; r++) {
@@ -578,9 +579,8 @@ static void render_bank_heist(const AtariEnvState* s, uint8_t* fb, const ThemePa
     *out_py = py;
 }
 
-static void render_amidar(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_amidar(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const AmidarState* a = &s->g.amidar;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, 1.0f - (float)a->edges_left / 58.0f, p->friendly);
     const int ox = 8, oy = 11, dx = 8, dy = 11;
     for (int r = 0; r < 4; r++) {
@@ -616,9 +616,8 @@ static void render_amidar(const AtariEnvState* s, uint8_t* fb, const ThemePalett
     *out_py = py;
 }
 
-static void render_beam_rider(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_beam_rider(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const BeamRiderState* br = &s->g.beam_rider;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)br->torpedoes / 3.0f, p->bullet_p);
     /* Horizon & 5 perspective grid beams */
     rgb_hline(fb, 0, 63, 12, p->wall_hi);
@@ -664,9 +663,8 @@ static void render_beam_rider(const AtariEnvState* s, uint8_t* fb, const ThemePa
     *out_py = 56;
 }
 
-static void render_gopher(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_gopher(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const GopherState* g = &s->g.gopher;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)g->gophers_hit / 8.0f, p->friendly);
     /* Sky, grass strip, and underground soil */
     rgb_rect(fb, 0, 5, 64, 21, p->bg_alt);
@@ -695,9 +693,8 @@ static void render_gopher(const AtariEnvState* s, uint8_t* fb, const ThemePalett
     *out_py = 24;
 }
 
-static void render_kangaroo(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_kangaroo(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const KangarooState* k = &s->g.kangaroo;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)k->timer / 1400.0f, p->hud_accent);
     const int fy[3] = {56, 39, 22};
     for (int f = 0; f < 3; f++) {
@@ -736,9 +733,8 @@ static void render_kangaroo(const AtariEnvState* s, uint8_t* fb, const ThemePale
     *out_py = py;
 }
 
-static void render_road_runner(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_road_runner(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const RoadRunnerState* rr = &s->g.road_runner;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)rr->distance / 1200.0f, p->collectible);
     const int ly[4] = {16, 28, 40, 52};
     for (int l = 0; l < 4; l++) {
@@ -767,9 +763,8 @@ static void render_road_runner(const AtariEnvState* s, uint8_t* fb, const ThemeP
     *out_py = py;
 }
 
-static void render_yars_revenge(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_yars_revenge(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const YarsRevengeState* y = &s->g.yars_revenge;
-    rgb_clear(fb, p->bg);
     rgb_draw_hud(fb, s, p, (float)y->cannon_charge / 4.0f, p->bullet_p);
     /* Shimmering Neutral Zone vertical band */
     int nz0 = px_norm_x(y->nz_x);
@@ -807,9 +802,8 @@ static void render_yars_revenge(const AtariEnvState* s, uint8_t* fb, const Theme
     *out_py = py;
 }
 
-static void render_pong(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
+ATARI_DEV static void render_pong(const AtariEnvState* s, uint8_t* fb, const ThemePalette* p, int* out_px, int* out_py) {
     const PongState* pg = &s->g.pong;
-    rgb_clear(fb, p->bg);
     /* Top HUD: left CPU score bar (red) and right player score bar (cyan), each out of 21. */
     rgb_rect(fb, 0, 0, RGB_W, 5, p->hud_bg);
     rgb_hline(fb, 0, RGB_W - 1, 4, p->wall);
@@ -842,7 +836,7 @@ static void render_pong(const AtariEnvState* s, uint8_t* fb, const ThemePalette*
     *out_py = py;
 }
 
-static void dispatch_render_rgb(const AtariEnvState* s, uint8_t* fb) {
+ATARI_DEV static void dispatch_render_rgb_body(const AtariEnvState* s, uint8_t* fb, int* out_px, int* out_py) {
     const ThemePalette* p = (s->variant_id == 1) ? &PALETTE_SOLAR : &PALETTE_CLASSIC;
     int px = 32, py = 32;
     switch (s->game_id) {
@@ -865,6 +859,19 @@ static void dispatch_render_rgb(const AtariEnvState* s, uint8_t* fb) {
         case GAME_YARS_REVENGE:   render_yars_revenge(s, fb, p, &px, &py); break;
         default:                  render_breakout(s, fb, p, &px, &py); break;
     }
+    *out_px = px;
+    *out_py = py;
+}
+
+ATARI_DEV static void dispatch_render_rgb(const AtariEnvState* s, uint8_t* fb) {
+    const ThemePalette* p = (s->variant_id == 1) ? &PALETTE_SOLAR : &PALETTE_CLASSIC;
+    for (int i = 0; i < RGB_H * RGB_W; i++) {
+        fb[i * 3 + 0] = p->bg.r;
+        fb[i * 3 + 1] = p->bg.g;
+        fb[i * 3 + 2] = p->bg.b;
+    }
+    int px = 32, py = 32;
+    dispatch_render_rgb_body(s, fb, &px, &py);
     if (s->obs_mode == OBS_PARTIAL) {
         rgb_apply_fog(fb, px, py, p);
     }

@@ -293,6 +293,8 @@ def paired_bootstrap_ci(
     a: list[float], b: list[float], *, n_boot: int = 2000, seed: int = 0
 ) -> tuple[float, float, float]:
     """Paired bootstrap 95% CI for mean(a - b)."""
+    if len(a) != len(b):
+        raise ValueError(f"paired_bootstrap_ci requires equal lengths, got {len(a)} and {len(b)}")
     diffs = np.asarray(
         [float(x) - float(y) for x, y in zip(a, b) if math.isfinite(float(x)) and math.isfinite(float(y))],
         dtype=np.float64,

@@ -132,6 +132,8 @@ GAME_BY_NAME: dict[str, GameSpec] = {spec.name: spec for spec in GAME_SPECS}
 
 def resolve_game_id(game: str | int) -> int:
     """Resolve a game name or integer ID into its canonical `game_id` (`0..16`)."""
+    if isinstance(game, bool):
+        raise TypeError(f"Expected game name or int ID, got bool {game!r}")
     if isinstance(game, int):
         if 0 <= game < len(GAME_SPECS):
             return game

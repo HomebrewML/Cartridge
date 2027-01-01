@@ -176,11 +176,14 @@ def test_phase_validation() -> None:
 def test_evaluate_phase_eliminates_survivorship_bias() -> None:
     import numpy as np
 
-    from cartridge.runner import _evaluate_phase
+    from cartridge.runner import _evaluate_all_batched
 
     class _DummyAgent:
         def act(self, obs, rewards, dones, *, eval_mode=False):
             return np.zeros(obs.shape[0], dtype=np.int32)
+
+        def diagnostics(self, sample_obs=None):
+            return {}
 
     class _BiasedDurationEnv:
         """Env 0 survives 10 ticks with score 100.0; envs 1..7 die on tick 1 with score 1.0."""
@@ -189,18 +192,28 @@ def test_evaluate_phase_eliminates_survivorship_bias() -> None:
             self.num_envs_int = n
             self.observations = np.zeros((n, 12, 64, 64), dtype=np.uint8)
             self.rewards = np.zeros(n, dtype=np.float32)
-            self.boundaries = np.zeros(n, dtype=np.int32)
+            self.boundaries = np.full(n, 3, dtype=np.int32)
             self.ep_scores = np.zeros(n, dtype=np.float32)
             self._t = 0
+            self._quotas = np.zeros(n, dtype=np.int32)
+            self._counts = np.zeros(n, dtype=np.int32)
+            self._sums = np.zeros(n, dtype=np.float64)
+            self.eval_active = np.zeros(n, dtype=np.uint8)
+            self._remaining = 0
 
-        def configure(self, **_kwargs) -> None:
-            pass
-
-        def switch_game(self, _game, seed=0):
+        def configure_envs(self, **_kwargs):
             self._t = 0
+            self.boundaries[:] = 3
             return self.observations
 
-        def step(self, _actions) -> None:
+        def eval_init(self, quotas) -> None:
+            self._quotas = np.asarray(quotas, dtype=np.int32)
+            self._counts = np.zeros(self.num_envs_int, dtype=np.int32)
+            self._sums = np.zeros(self.num_envs_int, dtype=np.float64)
+            self.eval_active = (self._quotas > 0).astype(np.uint8)
+            self._remaining = int(np.sum(self._quotas))
+
+        def eval_step(self, _actions) -> None:
             self._t += 1
             self.boundaries[:] = 0
             self.ep_scores[:] = 0.0
@@ -211,11 +224,38 @@ def test_evaluate_phase_eliminates_survivorship_bias() -> None:
             if self._t == 10:
                 self.boundaries[0] = 2
                 self.ep_scores[0] = 100.0
+            for idx in np.nonzero((self.boundaries >= 2) & (self.eval_active > 0))[0]:
+                self._sums[idx] += float(self.ep_scores[idx])
+                self._counts[idx] += 1
+                self._remaining -= 1
+                if self._counts[idx] >= self._quotas[idx]:
+                    self.eval_active[idx] = 0
+
+        def eval_remaining(self) -> int:
+            return int(self._remaining)
+
+        def eval_results(self):
+            return self._sums.astype(np.float32), self._counts.copy()
 
     # With eval_episodes=1 < n_envs=8, pre-assigned quota [1, 0, ..., 0] must wait for env 0 (100.0),
-    # never cherry-picking the fastest-dying env 1..7 (1.0).
-    score = _evaluate_phase(_DummyAgent(), _BiasedDurationEnv(8), Phase("breakout", steps=100), eval_episodes=1, seed=0)
-    assert score == pytest.approx(100.0)
+    # never cherry-picking the fastest-dying envs 1..7 (1.0).
+    ph = Phase("breakout", steps=100)
+    sched = Schedule(phases=(ph,), eval_games=(ph,), eval_episodes=1, num_envs=8)
+    ep = _evaluate_all_batched(
+        _DummyAgent(),
+        _BiasedDurationEnv(8),
+        sched,
+        is_gpu=False,
+        per_game_n=8,
+        step=0,
+        frames=0,
+        phase_idx=0,
+        active_key="breakout",
+        eval_episodes=1,
+        seed=0,
+        sample_obs=None,
+    )
+    assert ep.scores["breakout"] == pytest.approx(100.0)
 
 
 def test_nan_checkpoint_does_not_poison_summary() -> None:
@@ -294,3 +334,39 @@ def test_rliable_stats_exports_diagnostics_and_suite_reporting(tmp_path: Path) -
     assert "Suite IQM (95% CI)" in suite_md and "2/2" in suite_md
     forest_png = plot_suite_forest(suite, tmp_path / "forest.png", compare="ppo")
     assert Path(forest_png).is_file()
+
+
+def test_schedule_metrics_and_report_edge_guards(tmp_path: Path) -> None:
+    from cartridge.report import plot_continuous_curves, plot_diagnostics
+
+    p_fs2 = Phase("breakout", steps=100, frameskip=2)
+    assert p_fs2.key == "breakout:fs2"
+
+    custom_ev = (Phase("pong", steps=100),)
+    sched = Schedule(phases=(Phase("breakout", steps=100),), eval_games=custom_ev, eval_every=50)
+    assert [p.key for p in sched.reconfigure(variant_id=1).eval_games] == ["pong"]
+
+    shorthand = Schedule.from_dict(
+        {"games": ["breakout"], "steps": 100, "max_episode_steps": 321, "max_steps_without_reward": 654, "label": "custom_b"}
+    )
+    assert shorthand.phases[0].max_episode_steps == 321
+    assert shorthand.phases[0].max_steps_without_reward == 654
+    assert shorthand.phases[0].label == "custom_b"
+
+    with pytest.raises(ValueError, match="equal lengths"):
+        paired_bootstrap_ci([1.0, 2.0], [1.0])
+
+    tr = RunTrace(
+        "ppo", "ppo", 100, {}, sched.to_dict(),
+        [PhaseRecord(0, "breakout", "breakout", 0, 100, 100, 1, 1.0, 1.0, 1.0)],
+        [EvalPoint(0, 0, 0, "breakout", {"breakout": 1.0}, {"dormant_frac": 0.1, "feature_rank": 10.0})],
+        100, 400, 1.0, 100.0,
+    )
+    assert format_canaries({"ppo": [tr]}, fmt="json") == "[]"
+    assert format_canaries({"ppo": [tr]}, fmt="csv") == ""
+    assert format_canaries({"ppo": [tr]}, fmt="latex").startswith("%")
+
+    with pytest.raises(ValueError, match="matched 0 submissions"):
+        plot_continuous_curves({"ppo": [tr]}, tmp_path / "x.png", include=["nonexistent"])
+    with pytest.raises(ValueError, match="matched 0 submissions"):
+        plot_diagnostics({"ppo": [tr]}, tmp_path / "y.png", include=["nonexistent"])

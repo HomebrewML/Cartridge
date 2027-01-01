@@ -179,3 +179,33 @@ def test_prismbo_disjoint_seed_guard_or_live_smoke(tmp_path: Path) -> None:
     )
     assert res["n_trials"] == 5
     assert (tmp_path / "hpo_ok" / "best_hparams.json").is_file()
+
+
+def test_cli_flag_guards_resume_mismatch_and_random_checkpoint_error(tmp_path: Path) -> None:
+    from cartridge import RunConfig, run_benchmark
+
+    with pytest.raises(ValueError):
+        RunConfig(workers=-1)
+    with pytest.raises(ValueError):
+        RunConfig(num_threads=0)
+
+    bad_arg_sets = [
+        ["run", "random", "--benchmark", "breakout_pong", "--games", "breakout"],
+        ["run", "random", "--games", "breakout", "--steps", "0"],
+        ["run", "random", "--games", "breakout", "--step-scale", "nan"],
+        ["render", "--gallery", str(tmp_path / "g.png"), "--game", "pong"],
+        ["report", str(tmp_path), "--suite", "--plot", str(tmp_path / "p.png")],
+        ["report", str(tmp_path), "--forest-plot", str(tmp_path / "f.png")],
+    ]
+    for argv in bad_arg_sets:
+        with pytest.raises(SystemExit):
+            cli_main(argv)
+
+    sched1 = Schedule.from_games(["breakout"], steps=16, eval_every=16, eval_episodes=1, num_envs=2)
+    sched2 = Schedule.from_games(["pong"], steps=16, eval_every=16, eval_episodes=1, num_envs=2)
+    run_benchmark(["random"], sched1, seeds=(1,), config=RunConfig(resume=True), out_dir=tmp_path / "res_chk")
+    with pytest.raises(ValueError, match="mismatched"):
+        run_benchmark(["random"], sched2, seeds=(1,), config=RunConfig(resume=True), out_dir=tmp_path / "res_chk")
+
+    with pytest.raises(NotImplementedError):
+        save_rollout_gif("breakout", str(tmp_path / "bad.gif"), submission="random", checkpoint="dummy.pt", steps=4)

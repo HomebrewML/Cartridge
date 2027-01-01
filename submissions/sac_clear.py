@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Iterable
+from typing import Any
 
 import numpy as np
 import torch
@@ -12,6 +13,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from cartridge.agent import Agent, EnvSpec
+from cartridge.cuda_env import render_fifo_pairs_gpu, replay_states_gpu
+from cartridge.env import STATE_GAME_ID_OFFSET
 
 SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "lr", "low": 5e-5, "high": 8e-4, "log": True, "role": "lr"},
@@ -29,15 +32,21 @@ def _ortho(layer: nn.Module, gain: float) -> nn.Module:
     return layer
 
 
-def _make_opt(params: Iterable[nn.Parameter], opt: str, lr: float, weight_decay: float) -> torch.optim.Optimizer:
+def _make_opt(
+    params: Iterable[nn.Parameter],
+    opt: str,
+    lr: float,
+    weight_decay: float,
+    device: torch.device,
+) -> torch.optim.Optimizer:
     plist = list(params)
     key = opt.strip().lower()
+    is_cuda = device.type == "cuda"
     if key == "adamw":
-        return torch.optim.AdamW(plist, lr=lr, weight_decay=weight_decay, eps=1e-5)
+        return torch.optim.AdamW(plist, lr=lr, weight_decay=weight_decay, eps=1e-5, fused=is_cuda)
     if key == "sgdm":
-        return torch.optim.SGD(plist, lr=lr, momentum=0.9, weight_decay=weight_decay)
+        return torch.optim.SGD(plist, lr=lr, momentum=0.9, weight_decay=weight_decay, fused=is_cuda)
     if key.startswith("hb:"):
-        os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
         import heavyball
 
         cls_name = opt.split(":", 1)[1]
@@ -51,8 +60,25 @@ def _make_opt(params: Iterable[nn.Parameter], opt: str, lr: float, weight_decay:
     raise ValueError(f"Unknown opt={opt!r}; expected adamw|sgdm|hb:<Name>")
 
 
+def _sample_gumbel(logits: torch.Tensor) -> torch.Tensor:
+    u = torch.empty_like(logits, dtype=torch.float32).uniform_(1e-6, 1.0 - 1e-6)
+    return (logits.float() - (-u.log()).log()).argmax(dim=-1)
+
+
+def _dlpack_obs(obs_gpu: Any) -> torch.Tensor:
+    return torch.from_dlpack(obs_gpu).permute(0, 3, 1, 2)
+
+
 class _CNNHead(nn.Module):
-    def __init__(self, in_channels: int, num_actions: int, hidden_size: int, head_gain: float) -> None:
+    def __init__(
+        self,
+        in_channels: int,
+        num_actions: int,
+        hidden_size: int,
+        head_gain: float,
+        *,
+        use_layernorm: bool = True,
+    ) -> None:
         super().__init__()
         self.conv = nn.Sequential(
             _ortho(nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), math.sqrt(2.0)),
@@ -64,7 +90,7 @@ class _CNNHead(nn.Module):
             nn.Flatten(),
         )
         self.fc = _ortho(nn.Linear(64 * 4 * 4, hidden_size), math.sqrt(2.0))
-        self.norm = nn.LayerNorm(hidden_size)
+        self.norm: nn.Module = nn.LayerNorm(hidden_size) if use_layernorm else nn.Identity()
         self.out = _ortho(nn.Linear(hidden_size, num_actions), head_gain)
 
     def features(self, x: torch.Tensor) -> torch.Tensor:
@@ -74,10 +100,65 @@ class _CNNHead(nn.Module):
         return self.out(self.features(x))
 
 
+class _TwinCNNHead(nn.Module):
+    """Fused groups=2 Twin Q-Critics executing both independent CNN+MLP critics in one kernel pass."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        num_actions: int,
+        hidden_size: int,
+        head_gain: float = 1.0,
+        *,
+        use_layernorm: bool = True,
+    ) -> None:
+        super().__init__()
+        self.use_layernorm = bool(use_layernorm)
+        self.c1 = nn.Conv2d(2 * in_channels, 64, kernel_size=8, stride=4, groups=2)
+        self.c2 = nn.Conv2d(64, 128, kernel_size=4, stride=2, groups=2)
+        self.c3 = nn.Conv2d(128, 128, kernel_size=3, stride=1, groups=2)
+        self.fc_w = nn.Parameter(torch.empty(2, 1024, hidden_size))
+        self.fc_b = nn.Parameter(torch.zeros(2, 1, hidden_size))
+        self.ln_w = nn.Parameter(torch.ones(2, 1, hidden_size)) if self.use_layernorm else None
+        self.ln_b = nn.Parameter(torch.zeros(2, 1, hidden_size)) if self.use_layernorm else None
+        self.out_w = nn.Parameter(torch.empty(2, hidden_size, num_actions))
+        self.out_b = nn.Parameter(torch.zeros(2, 1, num_actions))
+
+        with torch.no_grad():
+            for i in range(2):
+                ref = _CNNHead(in_channels, num_actions, hidden_size, head_gain, use_layernorm=use_layernorm)
+                self.c1.weight[i * 32 : (i + 1) * 32].copy_(ref.conv[0].weight)  # type: ignore[arg-type]
+                self.c1.bias[i * 32 : (i + 1) * 32].copy_(ref.conv[0].bias)  # type: ignore[union-attr]
+                self.c2.weight[i * 64 : (i + 1) * 64].copy_(ref.conv[2].weight)  # type: ignore[arg-type]
+                self.c2.bias[i * 64 : (i + 1) * 64].copy_(ref.conv[2].bias)  # type: ignore[union-attr]
+                self.c3.weight[i * 64 : (i + 1) * 64].copy_(ref.conv[4].weight)  # type: ignore[arg-type]
+                self.c3.bias[i * 64 : (i + 1) * 64].copy_(ref.conv[4].bias)  # type: ignore[union-attr]
+                self.fc_w[i].copy_(ref.fc.weight.t())
+                self.fc_b[i, 0].copy_(ref.fc.bias)
+                self.out_w[i].copy_(ref.out.weight.t())
+                self.out_b[i, 0].copy_(ref.out.bias)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        b = int(x.shape[0])
+        x2 = torch.cat((x, x), dim=1)
+        y = F.relu(self.c3(F.relu(self.c2(F.relu(self.c1(x2))))))
+        flat = y.contiguous().reshape(b, 2, 64 * 4 * 4).permute(1, 0, 2).contiguous()
+        z = torch.bmm(flat, self.fc_w) + self.fc_b
+        if self.use_layernorm and self.ln_w is not None and self.ln_b is not None:
+            zf = z.float()
+            mean = zf.mean(dim=-1, keepdim=True)
+            var = zf.var(dim=-1, unbiased=False, keepdim=True)
+            z = ((zf - mean) * torch.rsqrt(var + 1e-5) * self.ln_w.float() + self.ln_b.float()).to(z.dtype)
+        q = torch.bmm(F.relu(z), self.out_w) + self.out_b
+        return q[0], q[1]
+
+
 class _TransitionBuffer:
-    """Lazily-growing uint8 buffer supporting circular FIFO or Vitter reservoir with optional logits."""
+    """Lazily-growing uint8 buffer supporting circular FIFO or Vitter reservoir with optional logits (CPU fallback)."""
 
     def __init__(self, capacity: int, obs_shape: tuple[int, int, int], num_actions: int, mode: str) -> None:
+        if mode not in ("fifo", "reservoir"):
+            raise ValueError(f"Unknown replay mode={mode!r}; expected fifo|reservoir")
         self.mode = mode
         self.max_cap = max(256, int(capacity))
         self.obs_shape = obs_shape
@@ -213,8 +294,195 @@ class _TransitionBuffer:
         return base
 
 
+class _GPUHybridStateBuffers:
+    """Fused 158x-compressed GPU FIFO 1-state ring + 160x-compressed GPU Vitter Reservoir with logits!
+
+    Total VRAM for 50k FIFO + 50k Reservoir = ~65 MB (down from 9.83 GB host RAM!).
+    """
+
+    def __init__(
+        self,
+        fifo_cap: int,
+        res_cap: int,
+        num_envs: int,
+        frame_stack: int,
+        state_nbytes: int,
+        num_actions: int,
+        device: torch.device,
+    ) -> None:
+        self.n_envs = int(num_envs)
+        self.fs = int(frame_stack)
+        self.st_bytes = int(state_nbytes)
+        self.num_actions = int(num_actions)
+        self.device = device
+
+        # 1) Circular 1-state FIFO ring
+        self.t_cap = max(self.fs + 4, (int(fifo_cap) + self.n_envs - 1) // self.n_envs + self.fs + 2)
+        self.max_valid_ticks = self.t_cap - (self.fs + 2)
+        self.ring_states = torch.empty((self.t_cap, self.n_envs, self.st_bytes), dtype=torch.uint8, device=device)
+        self.ring_resets = torch.ones((self.t_cap, self.n_envs), dtype=torch.uint8, device=device)
+        self.ring_act = torch.zeros((self.t_cap, self.n_envs), dtype=torch.long, device=device)
+        self.ring_rew = torch.zeros((self.t_cap, self.n_envs), dtype=torch.float32, device=device)
+        self.ring_done = torch.zeros((self.t_cap, self.n_envs), dtype=torch.float32, device=device)
+        self.ring_logits = torch.zeros((self.t_cap, self.n_envs, self.num_actions), dtype=torch.float32, device=device)
+        self._ones_u8 = torch.ones(self.n_envs, dtype=torch.uint8, device=device)
+        self._env_arange = torch.arange(self.n_envs, dtype=torch.int64, device=device)
+        self._fs_arange = torch.arange(self.fs, dtype=torch.int64, device=device).unsqueeze(0)
+        self.w_cur = 0
+        self.w_prev = -1
+        self.valid_ticks = 0
+        self.fifo_size = 0
+
+        # 2) Sync-free Vitter Algorithm-R 1-state + fs-action Reservoir (+1 trash slot)
+        self.res_max = max(256, int(res_cap))
+        self.res_states = torch.empty((self.res_max + 1, self.st_bytes), dtype=torch.uint8, device=device)
+        self.res_seq_acts = torch.zeros((self.res_max + 1, self.fs), dtype=torch.int32, device=device)
+        self.res_pads = torch.zeros(self.res_max + 1, dtype=torch.uint8, device=device)
+        self.res_gids = torch.zeros(self.res_max + 1, dtype=torch.uint8, device=device)
+        self.res_act = torch.zeros(self.res_max + 1, dtype=torch.long, device=device)
+        self.res_rew = torch.zeros(self.res_max + 1, dtype=torch.float32, device=device)
+        self.res_done = torch.zeros(self.res_max + 1, dtype=torch.float32, device=device)
+        self.res_logits = torch.zeros((self.res_max + 1, self.num_actions), dtype=torch.float32, device=device)
+        self._trash = torch.tensor(self.res_max, dtype=torch.int64, device=device)
+        self.res_size = 0
+        self.res_seen = 0
+
+    def finish_prev(
+        self,
+        states_t: torch.Tensor,
+        rew_t: torch.Tensor,
+        done_t: torch.Tensor,
+        dones_code_t: torch.Tensor,
+        *,
+        has_prev: bool,
+    ) -> None:
+        self.ring_states[self.w_cur].copy_(states_t)
+        self.ring_resets[self.w_cur].copy_((dones_code_t >= 2).to(torch.uint8) if has_prev else self._ones_u8)
+
+        if has_prev:
+            t0 = self.w_prev
+            self.ring_rew[t0].copy_(rew_t)
+            self.ring_done[t0].copy_(done_t)
+            self.valid_ticks = min(self.max_valid_ticks, self.valid_ticks + 1)
+            self.fifo_size = self.valid_ticks * self.n_envs
+
+            # Extract anchor state & fs-action sequence from FIFO ring for 160x reservoir insertion.
+            t_cur = torch.full((self.n_envs,), t0, dtype=torch.int64, device=self.device)
+            back = torch.zeros(self.n_envs, dtype=torch.int64, device=self.device)
+            stopped = self.ring_resets[t0].bool()
+            for _ in range(self.fs - 1):
+                t_prev = (t_cur - 1) % self.t_cap
+                t_cur = torch.where(stopped, t_cur, t_prev)
+                back = torch.where(stopped, back, back + 1)
+                stopped = stopped | self.ring_resets[t_cur, self._env_arange].bool()
+            st_start = self.ring_states[t_cur, self._env_arange]
+            pad = (self.fs - 1 - back).to(torch.uint8)
+            slots_j = (t_cur.unsqueeze(1) + self._fs_arange) % self.t_cap
+            seq_a = self.ring_act[slots_j, self._env_arange.unsqueeze(1)].to(torch.int32)
+            prev_a = self.ring_act[t0]
+            prev_log = self.ring_logits[t0]
+            gid_b = st_start[:, STATE_GAME_ID_OFFSET]
+
+            n = self.n_envs
+            r_in, d_in = rew_t, done_t
+            if self.res_size < self.res_max:
+                fill = min(n, self.res_max - self.res_size)
+                s0, s1 = self.res_size, self.res_size + fill
+                self.res_states[s0:s1].copy_(st_start[:fill])
+                self.res_seq_acts[s0:s1].copy_(seq_a[:fill])
+                self.res_pads[s0:s1].copy_(pad[:fill])
+                self.res_gids[s0:s1].copy_(gid_b[:fill])
+                self.res_act[s0:s1].copy_(prev_a[:fill])
+                self.res_rew[s0:s1].copy_(r_in[:fill])
+                self.res_done[s0:s1].copy_(d_in[:fill])
+                self.res_logits[s0:s1].copy_(prev_log[:fill])
+                self.res_size = s1
+                self.res_seen += fill
+                if fill < n:
+                    st_start, seq_a, pad, gid_b = st_start[fill:], seq_a[fill:], pad[fill:], gid_b[fill:]
+                    prev_a, r_in, d_in, prev_log = prev_a[fill:], r_in[fill:], d_in[fill:], prev_log[fill:]
+                    n -= fill
+                else:
+                    n = 0
+            if n > 0:
+                idx_stream = torch.arange(self.res_seen + 1, self.res_seen + n + 1, dtype=torch.float64, device=self.device)
+                draws = (torch.rand(n, dtype=torch.float64, device=self.device) * idx_stream).to(torch.int64)
+                slots = torch.where(draws < self.res_max, draws, self._trash)
+                eq = slots.unsqueeze(1) == slots.unsqueeze(0)
+                slots = torch.where(torch.triu(eq, diagonal=1).any(dim=1), self._trash, slots)
+                self.res_states[slots] = st_start
+                self.res_seq_acts[slots] = seq_a
+                self.res_pads[slots] = pad
+                self.res_gids[slots] = gid_b
+                self.res_act[slots] = prev_a
+                self.res_rew[slots] = r_in
+                self.res_done[slots] = d_in
+                self.res_logits[slots] = prev_log
+                self.res_seen += n
+
+    def record_step(self, acts_t: torch.Tensor, logits_t: torch.Tensor) -> None:
+        self.ring_act[self.w_cur].copy_(acts_t)
+        self.ring_logits[self.w_cur].copy_(logits_t.float())
+        self.w_prev = self.w_cur
+        self.w_cur = (self.w_cur + 1) % self.t_cap
+
+    def sample_hybrid(
+        self,
+        half: int,
+        obs_buf: torch.Tensor,
+        next_buf: torch.Tensor,
+        scratch_states: torch.Tensor,
+        *,
+        obs_format: str,
+        stream: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # First half: FIFO ring -> obs_buf[:half], next_buf[:half]
+        off = torch.randint(0, self.valid_ticks, (half,), device=self.device)
+        t_idx = ((self.w_prev - off) % self.t_cap).contiguous()
+        e_idx = torch.randint(0, self.n_envs, (half,), device=self.device)
+        render_fifo_pairs_gpu(
+            self.ring_states,
+            self.ring_resets,
+            t_idx,
+            e_idx,
+            obs_buf[:half],
+            next_buf[:half],
+            frame_stack=self.fs,
+            obs_format=obs_format,
+            stream=stream,
+        )
+        # Second half: Compressed Reservoir -> obs_buf[half:2*half], next_buf[half:2*half]
+        r_idx = torch.randint(0, self.res_size, (half,), device=self.device)
+        replay_states_gpu(
+            self.res_states[r_idx].contiguous(),
+            self.res_seq_acts[r_idx].contiguous(),
+            scratch_states,
+            obs_buf[half : 2 * half],
+            next_buf[half : 2 * half],
+            pre_pads_gpu=self.res_pads[r_idx].contiguous(),
+            sort_perm_gpu=torch.argsort(self.res_gids[r_idx]).contiguous(),
+            frame_stack=self.fs,
+            n_step=1,
+            obs_format=obs_format,
+            stream=stream,
+        )
+        act = torch.cat((self.ring_act[t_idx, e_idx], self.res_act[r_idx]), dim=0)
+        rew = torch.cat((self.ring_rew[t_idx, e_idx], self.res_rew[r_idx]), dim=0)
+        done = torch.cat((self.ring_done[t_idx, e_idx], self.res_done[r_idx]), dim=0)
+        return (
+            obs_buf[: 2 * half].permute(0, 3, 1, 2),
+            act,
+            rew,
+            done,
+            next_buf[: 2 * half].permute(0, 3, 1, 2),
+            self.res_logits[r_idx],
+        )
+
+
 class SACCLEARSubmission(Agent):
     """Boundary-free visual Discrete SAC combining 50/50 FIFO + Reservoir replay and actor KL distillation."""
+
+    cost_weight: float = 3.5
 
     def __init__(
         self,
@@ -234,17 +502,28 @@ class SACCLEARSubmission(Agent):
         kl_coef: float = 0.5,
         max_grad_norm: float = 10.0,
         weight_decay: float = 0.0,
+        use_layernorm: bool = True,
         opt: str = "adamw",
     ) -> None:
         self.spec = spec
         self.device = torch.device(spec.device)
-        if self.device.type == "cpu":
+        self._is_cuda = self.device.type == "cuda"
+        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
+        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
+        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
+        if self._is_cuda:
+            torch.backends.cudnn.benchmark = True
+            torch.set_float32_matmul_precision("high")
+        else:
             torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
         torch.manual_seed(spec.seed)
         self._rng = np.random.default_rng(spec.seed)
 
         self.gamma = float(gamma)
+        self.buffer_cap = int(buffer_size)
+        self.reservoir_cap = int(reservoir_size)
         self.batch_size = max(16, int(batch_size))
+        self.half = max(8, self.batch_size // 2)
         self.learning_starts = max(self.batch_size, int(learning_starts))
         self.train_freq = max(1, int(train_freq))
         self.grad_steps = max(1, int(grad_steps))
@@ -254,151 +533,291 @@ class SACCLEARSubmission(Agent):
 
         c_in = int(spec.obs_shape[0])
         h = int(hidden_size)
-        self.actor = _CNNHead(c_in, spec.num_actions, h, 0.01).to(self.device)
-        self.q1 = _CNNHead(c_in, spec.num_actions, h, 1.0).to(self.device)
-        self.q2 = _CNNHead(c_in, spec.num_actions, h, 1.0).to(self.device)
-        self.t1 = _CNNHead(c_in, spec.num_actions, h, 1.0).to(self.device)
-        self.t2 = _CNNHead(c_in, spec.num_actions, h, 1.0).to(self.device)
-        self.t1.load_state_dict(self.q1.state_dict())
-        self.t2.load_state_dict(self.q2.state_dict())
+        ln = bool(use_layernorm)
+        self.actor = _CNNHead(c_in, spec.num_actions, h, 0.01, use_layernorm=ln).to(
+            device=self.device, memory_format=torch.channels_last
+        )
+        self.critics = _TwinCNNHead(c_in, spec.num_actions, h, 1.0, use_layernorm=ln).to(
+            device=self.device, memory_format=torch.channels_last
+        )
+        self.targets = _TwinCNNHead(c_in, spec.num_actions, h, 1.0, use_layernorm=ln).to(
+            device=self.device, memory_format=torch.channels_last
+        )
+        self.targets.load_state_dict(self.critics.state_dict())
+        self._a_params = list(self.actor.parameters())
+        self._c_params = list(self.critics.parameters())
+        self._t_params = list(self.targets.parameters())
+        self._is_hb = opt.strip().lower().startswith("hb:")
 
-        self.actor_opt = _make_opt(self.actor.parameters(), opt, float(lr), float(weight_decay))
-        self.critic_opt = _make_opt([*self.q1.parameters(), *self.q2.parameters()], opt, float(lr), float(weight_decay))
+        self.actor_opt = _make_opt(self._a_params, opt, float(lr), float(weight_decay), self.device)
+        self.critic_opt = _make_opt(self._c_params, opt, float(lr), float(weight_decay), self.device)
         self.log_alpha = torch.zeros(1, dtype=torch.float32, device=self.device, requires_grad=True)
-        self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=float(lr))
+        self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=float(lr), fused=self._is_cuda)
         self.target_entropy = float(target_entropy_ratio) * math.log(float(spec.num_actions))
 
-        self.buf = _TransitionBuffer(buffer_size, spec.obs_shape, spec.num_actions, mode="fifo")
-        self.res_buf = _TransitionBuffer(reservoir_size, spec.obs_shape, spec.num_actions, mode="reservoir")
+        self._critic_fn: Any = self._critic_fwd_bwd
+        self._actor_fn: Any = self._actor_fwd_bwd
+        self._train_fn: Any = self._full_step
+        if self._is_cuda:
+            if self._is_hb:
+                self._critic_fn = torch.compile(self._critic_fwd_bwd, mode="default")
+                self._actor_fn = torch.compile(self._actor_fwd_bwd, mode="default")
+            else:
+                self._train_fn = torch.compile(self._full_step, mode="default")
+
+        self.buf: _TransitionBuffer | None = None
+        self.res_buf: _TransitionBuffer | None = None
+        self._gpu_hybrid: _GPUHybridStateBuffers | None = None
+        self._gpu_obs_b: torch.Tensor | None = None
+        self._gpu_nobs_b: torch.Tensor | None = None
+        self._gpu_scratch: torch.Tensor | None = None
         self._prev_obs: np.ndarray | None = None
         self._prev_act: np.ndarray | None = None
         self._prev_logits: np.ndarray | None = None
+        self._has_prev_gpu = False
         self._ticks = 0
         self.updates = 0
-        self.last_kl = 0.0
+        self._last_kl_t: torch.Tensor | None = None
 
     def _to_float(self, obs_u8: torch.Tensor) -> torch.Tensor:
-        return obs_u8.to(dtype=torch.float32).mul_(1.0 / 255.0)
+        return (
+            obs_u8.to(device=self.device, dtype=self._amp_dtype, memory_format=torch.channels_last, non_blocking=self._is_cuda)
+            .mul_(1.0 / 255.0)
+        )
+
+    def _ensure_cpu_bufs(self) -> tuple[_TransitionBuffer, _TransitionBuffer]:
+        if self.buf is None:
+            self.buf = _TransitionBuffer(self.buffer_cap, self.spec.obs_shape, self.spec.num_actions, mode="fifo")
+        if self.res_buf is None:
+            self.res_buf = _TransitionBuffer(self.reservoir_cap, self.spec.obs_shape, self.spec.num_actions, mode="reservoir")
+        return self.buf, self.res_buf
+
+    def _critic_fwd_bwd(
+        self, obs_f: torch.Tensor, act: torch.Tensor, rew: torch.Tensor, done: torch.Tensor, next_f: torch.Tensor
+    ) -> torch.Tensor:
+        alpha = self.log_alpha.exp().detach().clamp(1e-4, 2.0)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            n_logits = self.actor(next_f).float()
+            n_logp = F.log_softmax(n_logits, dim=-1)
+            n_probs = n_logp.exp()
+            tq1, tq2 = self.targets(next_f)
+            min_tq = torch.minimum(tq1.float(), tq2.float())
+            next_v = (n_probs * (min_tq - alpha * n_logp)).sum(dim=-1)
+            target = rew + self.gamma * (1.0 - done) * next_v
+
+        with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            q1_all, q2_all = self.critics(obs_f)
+        act_u = act.unsqueeze(1)
+        q1_a = q1_all.float().gather(1, act_u).squeeze(1)
+        q2_a = q2_all.float().gather(1, act_u).squeeze(1)
+        c_loss = F.smooth_l1_loss(q1_a, target) + F.smooth_l1_loss(q2_a, target)
+        self.critic_opt.zero_grad(set_to_none=True)
+        c_loss.backward()
+        nn.utils.clip_grad_norm_(self._c_params, self.max_grad_norm)
+        return alpha
+
+    def _actor_fwd_bwd(
+        self, obs_f: torch.Tensor, r_old_logits: torch.Tensor, alpha: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            logits = self.actor(obs_f).float()
+            with torch.no_grad():
+                q1_cur, q2_cur = self.critics(obs_f)
+                min_q = torch.minimum(q1_cur.float(), q2_cur.float())
+        logp = F.log_softmax(logits, dim=-1)
+        probs = logp.exp()
+        a_loss = (probs * (alpha * logp - min_q)).sum(dim=-1).mean()
+        if self.kl_coef > 0.0:
+            old_lp = F.log_softmax(r_old_logits.float(), dim=-1)
+            kl_loss = (old_lp.exp() * (old_lp - logp[self.half :])).sum(dim=-1).mean()
+            kl_t = kl_loss.detach()
+            a_loss = a_loss + self.kl_coef * kl_loss
+        else:
+            kl_t = obs_f.new_zeros((), dtype=torch.float32)
+
+        self.actor_opt.zero_grad(set_to_none=True)
+        a_loss.backward()
+        nn.utils.clip_grad_norm_(self._a_params, self.max_grad_norm)
+        entropy = -(probs[: self.half].detach() * logp[: self.half].detach()).sum(dim=-1).mean()
+        return entropy, kl_t
+
+    def _alpha_and_target(self, entropy: torch.Tensor) -> None:
+        alpha_loss = self.log_alpha * (entropy - self.target_entropy)
+        self.alpha_opt.zero_grad(set_to_none=True)
+        alpha_loss.backward()
+        self.alpha_opt.step()
+        with torch.no_grad():
+            torch._foreach_lerp_(self._t_params, self._c_params, self.tau)
+
+    def _full_step(
+        self,
+        obs_f: torch.Tensor,
+        act: torch.Tensor,
+        rew: torch.Tensor,
+        done: torch.Tensor,
+        next_f: torch.Tensor,
+        r_old_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        alpha = self._critic_fwd_bwd(obs_f, act, rew, done, next_f)
+        self.critic_opt.step()
+        entropy, kl_t = self._actor_fwd_bwd(obs_f, r_old_logits, alpha)
+        self.actor_opt.step()
+        self._alpha_and_target(entropy)
+        return kl_t
+
+    def _train_on_batch(
+        self,
+        obs_f: torch.Tensor,
+        act: torch.Tensor,
+        rew: torch.Tensor,
+        done: torch.Tensor,
+        next_f: torch.Tensor,
+        r_old_logits: torch.Tensor,
+    ) -> None:
+        if self._is_hb:
+            alpha = self._critic_fn(obs_f, act, rew, done, next_f)
+            self.critic_opt.step()
+            entropy, kl_t = self._actor_fn(obs_f, r_old_logits, alpha)
+            self.actor_opt.step()
+            self._alpha_and_target(entropy)
+        else:
+            kl_t = self._train_fn(obs_f, act, rew, done, next_f, r_old_logits)
+        if self.kl_coef > 0.0:
+            self._last_kl_t = kl_t
+        self.updates += 1
 
     def _train_step(self) -> None:
-        half = max(8, self.batch_size // 2)
-        f_obs, f_act, f_rew, f_done, f_next = self.buf.sample(half, self._rng, self.device)
-        r_obs, r_act, r_rew, r_done, r_next, r_old_logits = self.res_buf.sample(half, self._rng, self.device)
-
+        assert self.buf is not None and self.res_buf is not None
+        f_obs, f_act, f_rew, f_done, f_next = self.buf.sample(self.half, self._rng, self.device)
+        r_obs, r_act, r_rew, r_done, r_next, r_old_logits = self.res_buf.sample(self.half, self._rng, self.device)
         obs_f = self._to_float(torch.cat((f_obs, r_obs), dim=0))
         next_f = self._to_float(torch.cat((f_next, r_next), dim=0))
         act = torch.cat((f_act, r_act), dim=0)
         rew = torch.cat((f_rew, r_rew), dim=0)
         done = torch.cat((f_done, r_done), dim=0)
-        alpha = self.log_alpha.exp().detach().clamp(1e-4, 2.0)
+        self._train_on_batch(obs_f, act, rew, done, next_f, r_old_logits)
 
-        with torch.no_grad():
-            n_logits = self.actor(next_f)
-            n_logp = F.log_softmax(n_logits, dim=-1)
-            n_probs = n_logp.exp()
-            min_tq = torch.minimum(self.t1(next_f), self.t2(next_f))
-            next_v = (n_probs * (min_tq - alpha * n_logp)).sum(dim=-1)
-            target = rew + self.gamma * (1.0 - done) * next_v
-
-        q1_a = self.q1(obs_f).gather(1, act.unsqueeze(1)).squeeze(1)
-        q2_a = self.q2(obs_f).gather(1, act.unsqueeze(1)).squeeze(1)
-        c_loss = F.smooth_l1_loss(q1_a, target) + F.smooth_l1_loss(q2_a, target)
-        self.critic_opt.zero_grad()
-        c_loss.backward()
-        nn.utils.clip_grad_norm_([*self.q1.parameters(), *self.q2.parameters()], self.max_grad_norm)
-        self.critic_opt.step()
-
-        logits = self.actor(obs_f)
-        logp = F.log_softmax(logits, dim=-1)
-        probs = logp.exp()
-        with torch.no_grad():
-            min_q = torch.minimum(self.q1(obs_f), self.q2(obs_f))
-        a_loss = (probs * (alpha * logp - min_q)).sum(dim=-1).mean()
-        if self.kl_coef > 0.0:
-            old_lp = F.log_softmax(r_old_logits, dim=-1)
-            new_lp_r = logp[half:]
-            kl_loss = (old_lp.exp() * (old_lp - new_lp_r)).sum(dim=-1).mean()
-            self.last_kl = float(kl_loss.detach().item())
-            a_loss = a_loss + self.kl_coef * kl_loss
-
-        self.actor_opt.zero_grad()
-        a_loss.backward()
-        nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-        self.actor_opt.step()
-
-        entropy = -(probs[:half].detach() * logp[:half].detach()).sum(dim=-1).mean()
-        alpha_loss = self.log_alpha * (entropy - self.target_entropy)
-        self.alpha_opt.zero_grad()
-        alpha_loss.backward()
-        self.alpha_opt.step()
-
-        with torch.no_grad():
-            for tp, p in zip(self.t1.parameters(), self.q1.parameters()):
-                tp.data.mul_(1.0 - self.tau).add_(p.data, alpha=self.tau)
-            for tp, p in zip(self.t2.parameters(), self.q2.parameters()):
-                tp.data.mul_(1.0 - self.tau).add_(p.data, alpha=self.tau)
-        self.updates += 1
-
-    def act(
-        self,
-        obs: np.ndarray,
-        rewards: np.ndarray,
-        dones: np.ndarray,
-        *,
-        eval_mode: bool = False,
-    ) -> np.ndarray:
+    def act(self, obs: np.ndarray, rewards: np.ndarray, dones: np.ndarray, *, eval_mode: bool = False) -> np.ndarray:
         obs_u8 = torch.as_tensor(obs, dtype=torch.uint8, device=self.device)
         if eval_mode:
-            with torch.no_grad():
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
                 logits = self.actor(self._to_float(obs_u8))
-                acts = torch.distributions.Categorical(logits=logits).sample()
-            return acts.cpu().numpy().astype(np.int32)
+            return _sample_gumbel(logits).cpu().numpy().astype(np.int32)
 
+        buf, res_buf = self._ensure_cpu_bufs()
         if self._prev_obs is not None and self._prev_act is not None and self._prev_logits is not None:
             r_sym = (np.sign(rewards) * np.log1p(np.abs(rewards))).astype(np.float32)
             d_bin = (dones > 0).astype(np.float32)
-            self.buf.add_batch(self._prev_obs, self._prev_act, r_sym, d_bin, obs, self._rng)
-            self.res_buf.add_batch(self._prev_obs, self._prev_act, r_sym, d_bin, obs, self._rng, logits=self._prev_logits)
+            buf.add_batch(self._prev_obs, self._prev_act, r_sym, d_bin, obs, self._rng)
+            res_buf.add_batch(self._prev_obs, self._prev_act, r_sym, d_bin, obs, self._rng, logits=self._prev_logits)
             self._ticks += 1
-            if self.buf.size >= self.learning_starts and self._ticks % self.train_freq == 0:
+            if buf.size >= self.learning_starts and res_buf.size >= self.half and self._ticks % self.train_freq == 0:
                 for _ in range(self.grad_steps):
                     self._train_step()
 
-        with torch.no_grad():
-            logits = self.actor(self._to_float(obs_u8))
-            acts = torch.distributions.Categorical(logits=logits).sample().cpu().numpy().astype(np.int32)
-            logits_np = logits.cpu().numpy().astype(np.float32)
-
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            logits = self.actor(self._to_float(obs_u8)).float()
+        acts = _sample_gumbel(logits).cpu().numpy().astype(np.int32)
         self._prev_obs = obs.copy()
         self._prev_act = acts.copy()
-        self._prev_logits = logits_np
+        self._prev_logits = logits.cpu().numpy().astype(np.float32)
         return acts
 
-    def diagnostics(self, sample_obs: np.ndarray | None = None) -> dict[str, float]:
+    def act_gpu(
+        self,
+        obs_gpu: Any,
+        states_gpu: Any,
+        rewards_gpu: Any,
+        dones_gpu: Any,
+        *,
+        eval_mode: bool = False,
+        stream: int = 0,
+    ) -> torch.Tensor:
+        obs_t = _dlpack_obs(obs_gpu)
+        if eval_mode:
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+                logits = self.actor(obs_t)
+            return _sample_gumbel(logits).to(torch.int32)
+
+        states_t = torch.from_dlpack(states_gpu)
+        rewards_t = torch.from_dlpack(rewards_gpu)
+        dones_t = torch.from_dlpack(dones_gpu)
+        half = self.half
+        if self._gpu_hybrid is None:
+            st_b = int(states_t.shape[1])
+            c_in, h_px, w_px = (int(v) for v in self.spec.obs_shape)
+            self._gpu_hybrid = _GPUHybridStateBuffers(
+                self.buffer_cap, self.reservoir_cap, self.spec.num_envs, self.spec.frame_stack, st_b, self.spec.num_actions, self.device
+            )
+            self._gpu_obs_b = torch.empty((2 * half, h_px, w_px, c_in), dtype=self._amp_dtype, device=self.device)
+            self._gpu_nobs_b = torch.empty((2 * half, h_px, w_px, c_in), dtype=self._amp_dtype, device=self.device)
+            self._gpu_scratch = torch.empty((half, 2 * self.spec.frame_stack, st_b), dtype=torch.uint8, device=self.device)
+
+        r_sym = torch.sign(rewards_t) * torch.log1p(rewards_t.abs())
+        d_bin = (dones_t > 0).float()
+        self._gpu_hybrid.finish_prev(states_t, r_sym, d_bin, dones_t, has_prev=self._has_prev_gpu)
+        if self._has_prev_gpu:
+            self._ticks += 1
+            if self._gpu_hybrid.fifo_size >= self.learning_starts and self._gpu_hybrid.res_size >= half and self._ticks % self.train_freq == 0:
+                assert self._gpu_obs_b is not None and self._gpu_nobs_b is not None and self._gpu_scratch is not None
+                for _ in range(self.grad_steps):
+                    o_f, a_b, r_b, d_b, no_f, r_ol = self._gpu_hybrid.sample_hybrid(
+                        half,
+                        self._gpu_obs_b,
+                        self._gpu_nobs_b,
+                        self._gpu_scratch,
+                        obs_format=self.preferred_obs_format,
+                        stream=stream,
+                    )
+                    self._train_on_batch(o_f, a_b, r_b, d_b, no_f, r_ol)
+
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            logits = self.actor(obs_t).float()
+        acts = _sample_gumbel(logits)
+        self._gpu_hybrid.record_step(acts, logits)
+        self._has_prev_gpu = True
+        return acts.to(torch.int32)
+
+    def diagnostics(self, sample_obs: Any | None = None) -> dict[str, float]:
+        f_sz = float(self._gpu_hybrid.fifo_size) if self._gpu_hybrid is not None else (float(self.buf.size) if self.buf is not None else 0.0)
+        r_sz = float(self._gpu_hybrid.res_size) if self._gpu_hybrid is not None else (float(self.res_buf.size) if self.res_buf is not None else 0.0)
         out: dict[str, float] = {
             "updates": float(self.updates),
             "alpha": float(self.log_alpha.exp().item()),
-            "clear_kl": self.last_kl,
-            "buffer_size": float(self.buf.size),
-            "reservoir_size": float(self.res_buf.size),
+            "clear_kl": float(self._last_kl_t.item()) if self._last_kl_t is not None else 0.0,
+            "buffer_size": f_sz,
+            "reservoir_size": r_sz,
         }
-        if sample_obs is not None and len(sample_obs) >= 2:
-            with torch.no_grad():
-                h = self.actor.features(self._to_float(torch.as_tensor(sample_obs, dtype=torch.uint8, device=self.device)))
-                mean_act = h.abs().mean(dim=0)
-                out["dormant_frac"] = float((mean_act <= 0.025 * (mean_act.mean() + 1e-8)).float().mean().item())
-                hc = h - h.mean(dim=0, keepdim=True)
-                sv = torch.linalg.svdvals(hc)
-                p = (sv.pow(2) + 1e-12) / (sv.pow(2).sum() + 1e-12)
-                out["feature_rank"] = float(torch.exp(-(p * p.log()).sum()).item())
+        if sample_obs is None:
+            return out
+        if isinstance(sample_obs, np.ndarray):
+            if sample_obs.ndim != 4 or int(sample_obs.shape[0]) < 2:
+                return out
+            arr = sample_obs[: min(64, int(sample_obs.shape[0]))]
+            x = self._to_float(torch.as_tensor(arr, dtype=torch.uint8, device=self.device))
+        else:
+            t = sample_obs if isinstance(sample_obs, torch.Tensor) else torch.from_dlpack(sample_obs)
+            if t.ndim != 4 or int(t.shape[0]) < 2:
+                return out
+            t = t[: min(64, int(t.shape[0]))]
+            if int(t.shape[1]) != int(self.spec.obs_shape[0]):
+                t = t.permute(0, 3, 1, 2)
+            x = self._to_float(t) if t.dtype == torch.uint8 else t.to(device=self.device, dtype=self._amp_dtype, memory_format=torch.channels_last)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            h = self.actor.features(x).float()
+        mean_act = h.abs().mean(dim=0)
+        out["dormant_frac"] = float((mean_act <= 0.025 * (mean_act.mean() + 1e-8)).float().mean().item())
+        hc = h - h.mean(dim=0, keepdim=True)
+        sv = torch.linalg.svdvals(hc)
+        p = (sv.pow(2) + 1e-12) / (sv.pow(2).sum() + 1e-12)
+        out["feature_rank"] = float(torch.exp(-(p * p.log()).sum()).item())
         return out
 
     def save(self, path: str) -> None:
         torch.save(
             {
                 "actor": self.actor.state_dict(),
-                "q1": self.q1.state_dict(),
-                "q2": self.q2.state_dict(),
+                "critics": self.critics.state_dict(),
                 "log_alpha": self.log_alpha.detach(),
                 "updates": self.updates,
             },
@@ -408,8 +827,8 @@ class SACCLEARSubmission(Agent):
     def load(self, path: str) -> None:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
         self.actor.load_state_dict(ckpt["actor"])
-        self.q1.load_state_dict(ckpt["q1"])
-        self.q2.load_state_dict(ckpt["q2"])
+        self.critics.load_state_dict(ckpt["critics"])
+        self.targets.load_state_dict(self.critics.state_dict())
         if "log_alpha" in ckpt:
             self.log_alpha.data.copy_(ckpt["log_alpha"].to(self.device))
         self.updates = int(ckpt.get("updates", 0))
