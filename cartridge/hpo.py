@@ -1,4 +1,4 @@
-"""Thin PrismBO hyperparameter optimization adapter (`HomebrewML/LightBench@feat/prismbo-v5`)."""
+"""Thin asynchronous PrismBO hyperparameter optimization adapter (`HomebrewML/LightBench@feat/prismbo-v5`)."""
 
 from __future__ import annotations
 
@@ -13,22 +13,23 @@ from typing import Any
 
 from cartridge.agent import load_submission
 from cartridge.metrics import RunTrace, hpo_objective
-from cartridge.runner import RunConfig, run_jobs_parallel
+from cartridge.runner import JobPool, RunConfig, resolve_workers
 from cartridge.schedule import Schedule
+
+PRISMBO_INSTALL_SPEC = "git+https://github.com/HomebrewML/LightBench.git@feat/prismbo-v5"
 
 
 def _import_prismbo() -> tuple[Any, Any, Any, Any]:
     """Import `PrismBO`, `PrismBOConfig`, `SearchSpace`, `ParamSpec` from LightBench."""
     if importlib.util.find_spec("lightbench") is None or importlib.util.find_spec("lightbench.hpo") is None:
         raise ImportError(
-            "PrismBO requires LightBench's feat/prismbo-v5 branch:\n"
-            "  pip install 'git+https://github.com/HomebrewML/LightBench.git@feat/prismbo-v5'"
+            f"PrismBO requires LightBench's feat/prismbo-v5 branch:\n  pip install '{PRISMBO_INSTALL_SPEC}'"
         )
     mod = importlib.import_module("lightbench.hpo")
     if not hasattr(mod, "PrismBO"):
         raise ImportError(
-            "Installed `lightbench` does not expose `lightbench.hpo.PrismBO`. Install the PrismBO v5 branch:\n"
-            "  pip install 'git+https://github.com/HomebrewML/LightBench.git@feat/prismbo-v5'"
+            f"Installed `lightbench` does not expose `lightbench.hpo.PrismBO`. Install the PrismBO v5 branch:\n"
+            f"  pip install '{PRISMBO_INSTALL_SPEC}'"
         )
     return mod.PrismBO, mod.PrismBOConfig, mod.SearchSpace, mod.ParamSpec
 
@@ -65,7 +66,7 @@ def tune_submission(
     prismbo_seed: int = 0,
     resume: bool = True,
 ) -> dict[str, Any]:
-    """Optimize a standalone submission's `SEARCH_SPACE` on `schedule` using PrismBO."""
+    """Optimize a standalone submission's `SEARCH_SPACE` on `schedule` via the unified async `JobPool`."""
     PrismBO, PrismBOConfig, _, _ = _import_prismbo()
     sched = schedule if isinstance(schedule, Schedule) else Schedule.load(schedule)
     if int(tune_seed) in set(sched.seeds):
@@ -83,8 +84,30 @@ def tune_submission(
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     log_path = root / "hpo_trials.jsonl"
+    meta_path = root / "hpo_meta.json"
     traces_dir = root / "trial_traces"
     traces_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = config if config is not None else RunConfig()
+    sched_dict = tune_sched.to_dict()
+    fixed_hp = dict(loaded.hparams)
+    meta = {
+        "submission": loaded.spec,
+        "schedule": sched_dict,
+        "tune_seed": int(tune_seed),
+        "step_scale": float(step_scale),
+        "fixed_hparams": fixed_hp,
+        "search_params": [str(item["name"]) for item in loaded.search_space],
+    }
+    if resume and meta_path.is_file():
+        existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if existing_meta != meta:
+            raise ValueError(
+                f"Existing HPO directory {root} has mismatched metadata in {meta_path}; "
+                "pass --no-resume or use a fresh --out-dir"
+            )
+    if not resume or not meta_path.is_file():
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     history: list[dict[str, Any]] = []
     if resume and log_path.is_file():
@@ -96,22 +119,28 @@ def tune_submission(
             history.append(row)
             bo.tell(row["params"], loss=-float(row["score"]) if math.isfinite(float(row["score"])) else float("inf"))
 
-    cfg = config if config is not None else RunConfig()
-    sched_dict = tune_sched.to_dict()
-    fixed_hp = dict(loaded.hparams)
+    total_trials = int(trials)
+    max_concurrent = resolve_workers(cfg.workers, cfg.device, min(total_trials, max(1, int(batch_size))))
+    next_tid = max((int(r["trial_id"]) for r in history), default=-1) + 1
+    queued_params: list[dict[str, Any]] = []
+    log_mode = "a" if resume else "w"
 
-    while len(history) < int(trials):
-        q = min(max(1, int(batch_size)), int(trials) - len(history))
-        proposed = bo.suggest(n=q)
-        jobs: list[dict[str, Any]] = []
-        batch_meta: list[tuple[int, dict[str, Any], dict[str, Any], Path]] = []
-        for params in proposed:
-            tid = len(history) + len(batch_meta)
-            merged_hp = {**fixed_hp, **params}
-            tpath = traces_dir / f"trial_{tid:04d}.json"
-            batch_meta.append((tid, dict(params), merged_hp, tpath))
-            jobs.append(
-                {
+    with (
+        JobPool(max_workers=max_concurrent, device=cfg.device, prefix="cartridge_hpo_") as pool,
+        log_path.open(log_mode, encoding="utf-8") as fh,
+    ):
+        while len(history) < total_trials:
+            slots_free = min(max_concurrent - pool.active_count, total_trials - next_tid)
+            if slots_free > 0 and not queued_params:
+                queued_params.extend(dict(p) for p in bo.suggest(n=slots_free))
+
+            while queued_params and pool.active_count < max_concurrent and next_tid < total_trials:
+                params = queued_params.pop(0)
+                tid = next_tid
+                next_tid += 1
+                merged_hp = {**fixed_hp, **params}
+                tpath = traces_dir / f"trial_{tid:04d}.json"
+                job = {
                     "submission": loaded.spec,
                     "name": f"{loaded.name}_t{tid}",
                     "seed": int(tune_seed),
@@ -121,18 +150,13 @@ def tune_submission(
                     "out_path": str(tpath),
                     "checkpoint_dir": None,
                 }
-            )
+                pool.submit(job, label=f"trial {tid}", meta=(tid, params, merged_hp, tpath))
 
-        t0 = time.perf_counter()
-        run_jobs_parallel(jobs, workers=max(1, min(cfg.workers, len(jobs))), device=cfg.device)
-        batch_wall = time.perf_counter() - t0
-
-        with log_path.open("a", encoding="utf-8") as fh:
-            for tid, params, merged_hp, tpath in batch_meta:
+            completed = pool.poll_completed()
+            for (tid, params, merged_hp, tpath), wall in completed:
                 trace = RunTrace.load(tpath)
                 score = float(hpo_objective(trace))
-                loss = -score if math.isfinite(score) else float("inf")
-                bo.tell(params, loss=loss)
+                bo.tell(params, loss=-score if math.isfinite(score) else float("inf"))
                 row = {
                     "trial_id": tid,
                     "submission": loaded.name,
@@ -141,13 +165,18 @@ def tune_submission(
                     "score": score,
                     "sps": trace.sps,
                     "wall_seconds": trace.total_wall_seconds,
-                    "batch_wall_seconds": batch_wall,
+                    "batch_wall_seconds": wall,
                 }
                 history.append(row)
                 fh.write(json.dumps(row) + "\n")
                 fh.flush()
-                print(f"[prismbo] {loaded.name} trial={tid}/{trials} score={score:+.4f} params={params}", flush=True)
+                print(f"[prismbo] {loaded.name} trial={tid}/{total_trials} score={score:+.4f} params={params}", flush=True)
 
+            if not completed and pool.active_count > 0:
+                time.sleep(0.15)
+
+    if not history:
+        raise ValueError(f"No HPO trials completed for '{loaded.name}' (trials={total_trials})")
     best_row = max(history, key=lambda r: float(r["score"]))
     result = {
         "submission": loaded.spec,
@@ -160,5 +189,5 @@ def tune_submission(
         "best_hparams": dict(best_row["hparams"]),
         "best_trial_id": int(best_row["trial_id"]),
     }
-    (root / "best_hparams.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    (root / "best_hparams.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result

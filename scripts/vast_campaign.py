@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,10 +14,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from cartridge.hpo import PRISMBO_INSTALL_SPEC
+
 ROOT = Path(__file__).resolve().parent.parent
 VASTAI_BIN = Path.home() / ".local" / "bin" / "vastai"
-DEFAULT_IMAGE = "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel"
-PRISMBO_GIT = "git+https://github.com/HomebrewML/LightBench.git@feat/prismbo-v5"
+DEFAULT_IMAGE = "vastai/pytorch:cuda-13.2.1-auto"
 
 
 def _load_api_key(env_file: Path) -> str:
@@ -71,6 +73,11 @@ def _run_vast(args: list[str], api_key: str, *, parse_json: bool = True, timeout
         return json.loads(raw) if raw else {}
 
 
+def _min_cuda_from_image(image: str) -> str | None:
+    m = re.search(r"cuda[-_]?(\d+\.\d+)", image)
+    return m.group(1) if m else None
+
+
 def _search_offers(
     api_key: str,
     *,
@@ -81,13 +88,15 @@ def _search_offers(
     min_ram_gb: int,
     min_disk_gb: int,
     min_reliability: float,
+    min_cuda: str | None = None,
 ) -> list[dict[str, Any]]:
     gpu_q = gpu_name.replace(" ", "_")
+    cuda_clause = f" cuda_vers>={min_cuda}" if min_cuda else ""
     query = (
         f"rentable=true verified=true num_gpus={num_gpus} gpu_name={gpu_q} "
         f"dph<={max_hourly_usd} cpu_cores_effective>={min_cpu_cores} "
         f"cpu_ram>={min_ram_gb} disk_space>={min_disk_gb} "
-        f"reliability>={min_reliability} inet_down>=200"
+        f"reliability>={min_reliability} inet_down>=1000{cuda_clause}"
     )
     offers = _run_vast(["search", "offers", "-o", "dph", query], api_key, parse_json=True)
     if not isinstance(offers, list):
@@ -126,7 +135,8 @@ def _wait_for_ssh(api_key: str, instance_id: int, timeout_s: int = 420) -> tuple
     raise TimeoutError(f"Instance {instance_id} did not become SSH-ready within {timeout_s}s")
 
 
-def _bootstrap_remote(host: str, port: int) -> None:
+def _bootstrap_remote(host: str, port: int, *, image: str = DEFAULT_IMAGE) -> None:
+    subprocess.run(["ssh", *_ssh_opts(port), f"root@{host}", "mkdir -p /workspace/cartridge"], check=True)
     rsync_cmd = [
         "rsync", "-az", "--delete",
         "--exclude", ".env",
@@ -143,14 +153,23 @@ def _bootstrap_remote(host: str, port: int) -> None:
     ]
     subprocess.run(rsync_cmd, check=True)
 
+    cuda_ver = _min_cuda_from_image(image)
+    torch_upgrade = (
+        f"pip install --quiet --upgrade torch --index-url https://download.pytorch.org/whl/cu{cuda_ver.replace('.', '')} || true\n"
+        if cuda_ver
+        else ""
+    )
     setup_script = (
         "set -euo pipefail\n"
+        'export PATH="/venv/main/bin:/opt/conda/bin:/usr/local/cuda/bin:$PATH"\n'
         "cd /workspace/cartridge\n"
         "pip install --quiet --upgrade pip 'setuptools>=77' 'packaging>=24.2' wheel\n"
+        f"{torch_upgrade}"
         "pip install --quiet scipy scikit-learn optuna matplotlib pillow pytest ruff gymnasium\n"
         "pip install --quiet --no-deps heavyball\n"
-        f"pip install --quiet --no-deps '{PRISMBO_GIT}'\n"
+        f"pip install --quiet --no-deps '{PRISMBO_INSTALL_SPEC}'\n"
         "CARTRIDGE_NATIVE=1 pip install --no-build-isolation --no-deps -e .\n"
+        "python3 -c 'import torch; print(\"PyTorch:\", torch.__version__, \"CUDA:\", torch.version.cuda)'\n"
         "python3 -c 'from lightbench.hpo import PrismBO; print(\"PrismBO OK:\", PrismBO)'\n"
         "cartridge doctor\n"
         "cartridge bench --env-sizes 64,256,1024\n"
@@ -169,6 +188,7 @@ def _cmd_offers(args: argparse.Namespace) -> int:
         min_ram_gb=args.min_ram_gb,
         min_disk_gb=args.min_disk_gb,
         min_reliability=args.min_reliability,
+        min_cuda=_min_cuda_from_image(args.image),
     )
     if not offers:
         print("No matching Vast.ai offers found.")
@@ -196,6 +216,7 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         min_ram_gb=args.min_ram_gb,
         min_disk_gb=args.min_disk_gb,
         min_reliability=args.min_reliability,
+        min_cuda=_min_cuda_from_image(args.image),
     )
     if not offers:
         raise RuntimeError("No matching Vast.ai offers found under current constraints.")
@@ -241,7 +262,7 @@ def _cmd_launch(args: argparse.Namespace) -> int:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta.update({"ssh_host": host, "ssh_port": port})
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    _bootstrap_remote(host, port)
+    _bootstrap_remote(host, port, image=args.image)
     print(f"[vast] Ready on {host}:{port} (state saved in {meta_path})", flush=True)
     return 0
 
@@ -286,6 +307,7 @@ def main() -> int:
     p_off.add_argument("--min-ram-gb", type=int, default=64)
     p_off.add_argument("--min-disk-gb", type=int, default=80)
     p_off.add_argument("--min-reliability", type=float, default=0.97)
+    p_off.add_argument("--image", default=DEFAULT_IMAGE)
     p_off.add_argument("--limit", type=int, default=10)
 
     p_run = sub.add_parser("launch", help="Create and bootstrap a Vast.ai GPU node with PrismBO + Cartridge C11")

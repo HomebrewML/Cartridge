@@ -16,17 +16,12 @@
 
 #include "atari_c.h"
 
-static inline float eff_speed1(const AtariEnvState* s) {
-    float sp = s->speed_scale > 0.0f ? s->speed_scale : 1.0f;
-    return clampf(sp, 0.25f, 4.0f);
-}
-
 /* =========================================================================
  * 1. BREAKOUT (procedural brick gaps, paddle width & speed shift on variant 1)
  * ========================================================================= */
-static void breakout_serve(AtariEnvState* s, int fresh_ball) {
+ATARI_DEV static void breakout_serve(AtariEnvState* s, int fresh_ball) {
     BreakoutState* b = &s->g.breakout;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     b->ball_x = 0.20f + rng_uniform(&s->rng_state) * 0.60f;
     b->ball_y = 0.42f + rng_uniform(&s->rng_state) * 0.06f;
     float speed = (0.016f + 0.002f * (float)clampi(b->level, 0, 5)) * sp;
@@ -36,14 +31,14 @@ static void breakout_serve(AtariEnvState* s, int fresh_ball) {
     b->serve_timer = fresh_ball ? 6 : 3;
 }
 
-static void breakout_reset_wall(AtariEnvState* s) {
+ATARI_DEV static void breakout_reset_wall(AtariEnvState* s) {
     BreakoutState* b = &s->g.breakout;
     memset(b->bricks, 1, sizeof(b->bricks));
     b->bricks_left = 6 * 18;
     b->top_hit = 0;
 }
 
-static void breakout_reset(AtariEnvState* s) {
+ATARI_DEV static void breakout_reset(AtariEnvState* s) {
     BreakoutState* b = &s->g.breakout;
     memset(b, 0, sizeof(*b));
     s->lives = 5;
@@ -54,9 +49,9 @@ static void breakout_reset(AtariEnvState* s) {
     breakout_serve(s, 1);
 }
 
-static float breakout_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float breakout_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     BreakoutState* b = &s->g.breakout;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     int dx = ale_dx(ale_action);
     b->paddle_x = clampf(b->paddle_x + 0.022f * (float)dx, b->paddle_w * 0.5f, 1.0f - b->paddle_w * 0.5f);
@@ -143,7 +138,7 @@ static float breakout_tick(AtariEnvState* s, int ale_action, int* life_lost, int
 /* =========================================================================
  * 2. SPACE INVADERS (procedural fleet offset & damage, faster variant 1 wave)
  * ========================================================================= */
-static void space_invaders_reset_wave(AtariEnvState* s, int procedural) {
+ATARI_DEV static void space_invaders_reset_wave(AtariEnvState* s, int procedural) {
     SpaceInvadersState* si = &s->g.space_invaders;
     memset(si->aliens, 1, sizeof(si->aliens));
     si->aliens_left = 36;
@@ -160,7 +155,7 @@ static void space_invaders_reset_wave(AtariEnvState* s, int procedural) {
         si->dir = 1;
     }
     si->fleet_y = (s->variant_id == 1) ? 0.20f : 0.14f;
-    si->move_timer = clampi((int)(18.0f / eff_speed1(s)), 4, 24);
+    si->move_timer = clampi((int)(18.0f / eff_speed(s)), 4, 24);
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
             si->shields[i][j] = procedural ? (2 + rng_int(&s->rng_state, 2)) : 3;
@@ -168,7 +163,7 @@ static void space_invaders_reset_wave(AtariEnvState* s, int procedural) {
     }
 }
 
-static void space_invaders_reset(AtariEnvState* s) {
+ATARI_DEV static void space_invaders_reset(AtariEnvState* s) {
     SpaceInvadersState* si = &s->g.space_invaders;
     memset(si, 0, sizeof(*si));
     s->lives = 3;
@@ -178,9 +173,9 @@ static void space_invaders_reset(AtariEnvState* s) {
     space_invaders_reset_wave(s, 1);
 }
 
-static float space_invaders_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float space_invaders_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     SpaceInvadersState* si = &s->g.space_invaders;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (si->invuln_timer > 0) si->invuln_timer--;
     if (si->fire_cooldown > 0) si->fire_cooldown--;
@@ -216,7 +211,7 @@ static float space_invaders_tick(AtariEnvState* s, int ale_action, int* life_los
             if (si->p_bullet_active && si->ufo_active &&
                 fabsf(si->p_bullet_y - 0.07f) < 0.04f &&
                 fabsf(si->p_bullet_x - si->ufo_x) < 0.06f) {
-                static const float ufo_pts[4] = {50.0f, 100.0f, 150.0f, 300.0f};
+                ATARI_LOCAL_CONST float ufo_pts[4] = {50.0f, 100.0f, 150.0f, 300.0f};
                 rew += ufo_pts[rng_int(&s->rng_state, 4)];
                 si->ufo_active = 0;
                 si->ufo_timer = 260 + rng_int(&s->rng_state, 180);
@@ -348,7 +343,7 @@ static float space_invaders_tick(AtariEnvState* s, int ale_action, int* life_los
 /* =========================================================================
  * 3. MS. PAC-MAN (3 procedural maze layouts, ghost jitter, faster variant 1)
  * ========================================================================= */
-static const char* const MSPAC_MAPS[3][15] = {
+ATARI_CONST char MSPAC_MAPS[3][15][18] = {
     {
         "#################",
         "#P..#.......#..P#",
@@ -402,7 +397,7 @@ static const char* const MSPAC_MAPS[3][15] = {
     },
 };
 
-static void ms_pacman_reset_positions(AtariEnvState* s) {
+ATARI_DEV static void ms_pacman_reset_positions(AtariEnvState* s) {
     MsPacmanState* m = &s->g.ms_pacman;
     m->px = 8;
     m->py = 13;
@@ -419,7 +414,7 @@ static void ms_pacman_reset_positions(AtariEnvState* s) {
     m->invuln_timer = 20;
 }
 
-static void ms_pacman_load_board(AtariEnvState* s, int map_id) {
+ATARI_DEV static void ms_pacman_load_board(AtariEnvState* s, int map_id) {
     MsPacmanState* m = &s->g.ms_pacman;
     m->map_id = clampi(map_id, 0, 2);
     m->pellets_left = 0;
@@ -440,7 +435,7 @@ static void ms_pacman_load_board(AtariEnvState* s, int map_id) {
     }
 }
 
-static void ms_pacman_reset(AtariEnvState* s) {
+ATARI_DEV static void ms_pacman_reset(AtariEnvState* s) {
     MsPacmanState* m = &s->g.ms_pacman;
     memset(m, 0, sizeof(*m));
     s->lives = 3;
@@ -451,17 +446,17 @@ static void ms_pacman_reset(AtariEnvState* s) {
     m->g_timer = 0;
 }
 
-static int mspac_passable(const MsPacmanState* m, int x, int y) {
+ATARI_DEV static int mspac_passable(const MsPacmanState* m, int x, int y) {
     if (y == 6 && (x < 0 || x >= 17)) return 1;
     if (x < 0 || x >= 17 || y < 0 || y >= 15) return 0;
     return m->tiles[y * 17 + x] != 1;
 }
 
-static float ms_pacman_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
-    static const int DX[4] = {1, -1, 0, 0};
-    static const int DY[4] = {0, 0, -1, 1};
+ATARI_DEV static float ms_pacman_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+    ATARI_LOCAL_CONST int DX[4] = {1, -1, 0, 0};
+    ATARI_LOCAL_CONST int DY[4] = {0, 0, -1, 1};
     MsPacmanState* m = &s->g.ms_pacman;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
 
     if (m->invuln_timer > 0) m->invuln_timer--;
@@ -580,9 +575,9 @@ static float ms_pacman_tick(AtariEnvState* s, int ale_action, int* life_lost, in
 /* =========================================================================
  * 4. SEAQUEST (procedural initial spawns, faster enemies & oxygen on variant 1)
  * ========================================================================= */
-static void seaquest_spawn_one(AtariEnvState* s, int slot, int random_x) {
+ATARI_DEV static void seaquest_spawn_one(AtariEnvState* s, int slot, int random_x) {
     SeaquestState* q = &s->g.seaquest;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     int r = rng_int(&s->rng_state, 10);
     q->e_type[slot] = (r < 3) ? 3 : ((r < 7) ? 1 : 2);
     int from_left = rng_int(&s->rng_state, 2);
@@ -594,7 +589,7 @@ static void seaquest_spawn_one(AtariEnvState* s, int slot, int random_x) {
     q->evx[slot] = from_left ? spd : -spd;
 }
 
-static void seaquest_reset(AtariEnvState* s) {
+ATARI_DEV static void seaquest_reset(AtariEnvState* s) {
     SeaquestState* q = &s->g.seaquest;
     memset(q, 0, sizeof(*q));
     s->lives = 4;
@@ -609,9 +604,9 @@ static void seaquest_reset(AtariEnvState* s) {
     seaquest_spawn_one(s, 1, 1);
 }
 
-static float seaquest_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float seaquest_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     SeaquestState* q = &s->g.seaquest;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (q->invuln_timer > 0) q->invuln_timer--;
     if (q->fire_cd > 0) q->fire_cd--;
@@ -727,9 +722,9 @@ static float seaquest_tick(AtariEnvState* s, int ale_action, int* life_lost, int
 /* =========================================================================
  * 5. Q*BERT (procedural pre-flipped cubes & disc rows, faster variant 1)
  * ========================================================================= */
-static inline int qbert_idx(int r, int c) { return r * (r + 1) / 2 + c; }
+ATARI_DEV static inline int qbert_idx(int r, int c) { return r * (r + 1) / 2 + c; }
 
-static void qbert_reset_pyramid(AtariEnvState* s, int procedural) {
+ATARI_DEV static void qbert_reset_pyramid(AtariEnvState* s, int procedural) {
     QBertState* q = &s->g.qbert;
     memset(q->cubes, 0, sizeof(q->cubes));
     q->target_color = (s->variant_id == 1 || q->level >= 1) ? 2 : 1;
@@ -753,10 +748,10 @@ static void qbert_reset_pyramid(AtariEnvState* s, int procedural) {
     q->coily_active = 0;
     q->coily_hatched = 0;
     memset(q->ball_type, 0, sizeof(q->ball_type));
-    q->spawn_timer = clampi((int)(50.0f / eff_speed1(s)), 20, 60);
+    q->spawn_timer = clampi((int)(50.0f / eff_speed(s)), 20, 60);
 }
 
-static void qbert_reset(AtariEnvState* s) {
+ATARI_DEV static void qbert_reset(AtariEnvState* s) {
     QBertState* q = &s->g.qbert;
     memset(q, 0, sizeof(*q));
     s->lives = 4;
@@ -765,9 +760,9 @@ static void qbert_reset(AtariEnvState* s) {
     q->invuln_timer = 15;
 }
 
-static float qbert_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float qbert_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     QBertState* q = &s->g.qbert;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (q->invuln_timer > 0) q->invuln_timer--;
     if (q->jump_cd > 0) q->jump_cd--;
@@ -848,8 +843,8 @@ static float qbert_tick(AtariEnvState* s, int ale_action, int* life_lost, int* g
                     if (q->cr >= 5) { q->cr = 5; q->coily_hatched = 1; }
                 } else {
                     int best_r = q->cr, best_c = q->cc, best_d = 999;
-                    static const int DR[4] = {-1, -1, 1, 1};
-                    static const int DC[4] = {-1, 0, 0, 1};
+                    ATARI_LOCAL_CONST int DR[4] = {-1, -1, 1, 1};
+                    ATARI_LOCAL_CONST int DC[4] = {-1, 0, 0, 1};
                     for (int k = 0; k < 4; k++) {
                         int nr = q->cr + DR[k], nc = q->cc + DC[k];
                         if (nr < 0 || nr > 5 || nc < 0 || nc > nr) continue;
@@ -883,9 +878,9 @@ static float qbert_tick(AtariEnvState* s, int ale_action, int* life_lost, int* g
 /* =========================================================================
  * 6. ASTERIX (procedural initial items, reversed lane polarity on variant 1)
  * ========================================================================= */
-static void asterix_spawn_one(AtariEnvState* s, int slot, int random_x) {
+ATARI_DEV static void asterix_spawn_one(AtariEnvState* s, int slot, int random_x) {
     AsterixState* a = &s->g.asterix;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     int lane = rng_int(&s->rng_state, 8);
     int from_left = ((lane % 2) == a->polarity);
     a->iy[slot] = (uint8_t)lane;
@@ -895,7 +890,7 @@ static void asterix_spawn_one(AtariEnvState* s, int slot, int random_x) {
     a->ivx[slot] = from_left ? spd : -spd;
 }
 
-static void asterix_reset(AtariEnvState* s) {
+ATARI_DEV static void asterix_reset(AtariEnvState* s) {
     AsterixState* a = &s->g.asterix;
     memset(a, 0, sizeof(*a));
     s->lives = 3;
@@ -907,9 +902,9 @@ static void asterix_reset(AtariEnvState* s) {
     for (int i = 0; i < 3; i++) asterix_spawn_one(s, i, 1);
 }
 
-static float asterix_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float asterix_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     AsterixState* a = &s->g.asterix;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (a->invuln_timer > 0) a->invuln_timer--;
     if (a->move_cd > 0) a->move_cd--;
@@ -935,7 +930,7 @@ static float asterix_tick(AtariEnvState* s, int ale_action, int* life_lost, int*
         if (a->ix[i] < -0.05f || a->ix[i] > 1.05f) { a->i_type[i] = 0; continue; }
         if ((int)a->iy[i] == a->py && fabsf(a->ix[i] - a->px) < 0.065f) {
             if (a->i_type[i] == 1) {
-                static const float pts[4] = {50.0f, 100.0f, 200.0f, 300.0f};
+                ATARI_LOCAL_CONST float pts[4] = {50.0f, 100.0f, 200.0f, 300.0f};
                 rew += pts[clampi(a->level, 0, 3)];
                 a->items_eaten++;
                 if (a->items_eaten >= 12) { a->items_eaten = 0; a->level++; }
@@ -953,7 +948,7 @@ static float asterix_tick(AtariEnvState* s, int ale_action, int* life_lost, int*
 /* =========================================================================
  * 7. CENTIPEDE (procedural mushroom count/head start, faster variant 1 march)
  * ========================================================================= */
-static void centipede_spawn_wave(AtariEnvState* s) {
+ATARI_DEV static void centipede_spawn_wave(AtariEnvState* s) {
     CentipedeState* c = &s->g.centipede;
     int head_x = rng_int(&s->rng_state, 5);
     int8_t dir = rng_int(&s->rng_state, 2) ? 1 : -1;
@@ -969,10 +964,10 @@ static void centipede_spawn_wave(AtariEnvState* s) {
         int my = 1 + rng_int(&s->rng_state, 13);
         c->mush[my * 16 + mx] = 4;
     }
-    c->seg_timer = clampi((int)(10.0f / eff_speed1(s)), 3, 12);
+    c->seg_timer = clampi((int)(10.0f / eff_speed(s)), 3, 12);
 }
 
-static void centipede_reset(AtariEnvState* s) {
+ATARI_DEV static void centipede_reset(AtariEnvState* s) {
     CentipedeState* c = &s->g.centipede;
     memset(c, 0, sizeof(*c));
     s->lives = 3;
@@ -983,9 +978,9 @@ static void centipede_reset(AtariEnvState* s) {
     centipede_spawn_wave(s);
 }
 
-static float centipede_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float centipede_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     CentipedeState* c = &s->g.centipede;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (c->invuln_timer > 0) c->invuln_timer--;
     if (c->fire_cd > 0) c->fire_cd--;
@@ -1090,9 +1085,9 @@ static float centipede_tick(AtariEnvState* s, int ale_action, int* life_lost, in
 /* =========================================================================
  * 8. DEMON ATTACK (procedural demon positions; variant 1 splits from wave 0)
  * ========================================================================= */
-static void demon_attack_spawn_wave(AtariEnvState* s) {
+ATARI_DEV static void demon_attack_spawn_wave(AtariEnvState* s) {
     DemonAttackState* d = &s->g.demon_attack;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     memset(d->d_type, 0, sizeof(d->d_type));
     int n = clampi(4 + d->wave, 4, 6);
     for (int i = 0; i < n; i++) {
@@ -1105,18 +1100,18 @@ static void demon_attack_spawn_wave(AtariEnvState* s) {
     }
 }
 
-static void demon_attack_reset(AtariEnvState* s) {
+ATARI_DEV static void demon_attack_reset(AtariEnvState* s) {
     DemonAttackState* d = &s->g.demon_attack;
     memset(d, 0, sizeof(*d));
     s->lives = 4;
     d->px = 0.25f + 0.50f * rng_uniform(&s->rng_state);
-    d->l_cd = clampi((int)(28.0f / eff_speed1(s)), 10, 32);
+    d->l_cd = clampi((int)(28.0f / eff_speed(s)), 10, 32);
     demon_attack_spawn_wave(s);
 }
 
-static float demon_attack_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float demon_attack_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     DemonAttackState* d = &s->g.demon_attack;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     if (d->invuln_timer > 0) d->invuln_timer--;
     if (d->fire_cd > 0) d->fire_cd--;
@@ -1194,9 +1189,9 @@ static float demon_attack_tick(AtariEnvState* s, int ale_action, int* life_lost,
 /* =========================================================================
  * 9. PONG (21-point Atari 2600 paddle tennis vs tracking AI opponent)
  * ========================================================================= */
-static void pong_serve(AtariEnvState* s, int toward_player) {
+ATARI_DEV static void pong_serve(AtariEnvState* s, int toward_player) {
     PongState* pg = &s->g.pong;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     pg->ball_x = 0.50f;
     pg->ball_y = 0.22f + rng_uniform(&s->rng_state) * 0.56f;
     float dir = toward_player ? 1.0f : -1.0f;
@@ -1206,7 +1201,7 @@ static void pong_serve(AtariEnvState* s, int toward_player) {
     pg->rally_hits = 0;
 }
 
-static void pong_reset(AtariEnvState* s) {
+ATARI_DEV static void pong_reset(AtariEnvState* s) {
     PongState* pg = &s->g.pong;
     memset(pg, 0, sizeof(*pg));
     s->lives = 21;
@@ -1216,9 +1211,9 @@ static void pong_reset(AtariEnvState* s) {
     pong_serve(s, rng_int(&s->rng_state, 2));
 }
 
-static float pong_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
+ATARI_DEV static float pong_tick(AtariEnvState* s, int ale_action, int* life_lost, int* game_over) {
     PongState* pg = &s->g.pong;
-    float sp = eff_speed1(s);
+    float sp = eff_speed(s);
     float rew = 0.0f;
     float half_h = pg->paddle_h * 0.5f;
     int dy = ale_dy(ale_action);

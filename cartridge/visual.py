@@ -156,7 +156,6 @@ def _record_submission_frames(
         frameskip=4,
         frame_stack=int(frame_stack),
         obs_mode=obs_mode,
-        action_set="full",
         variant_id=variant_id,
         seed=seed,
     ) as env:
@@ -174,8 +173,8 @@ def _record_submission_frames(
         agent = loaded.cls(spec, **loaded.hparams)
         if checkpoint:
             agent.load(checkpoint)
-        last_r = np.zeros(1, dtype=np.float32)
-        last_d = np.full(1, 2, dtype=np.int32)
+        last_r = env.rewards
+        last_d = env.boundaries
         ep_score = 0.0
         for _ in range(max(1, int(steps))):
             rgb = _upscale_nearest(env.render_rgb(0), int(scale))

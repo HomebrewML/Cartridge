@@ -292,7 +292,7 @@ Swapping **only the optimizer** on identical PPO — each tuned independently wi
 CARTRIDGE_NATIVE=1 pip install -e .
 cartridge doctor
 
-# 2. Optional PyTorch + HeavyBall extras for the 20 standalone submissions:
+# 2. Optional PyTorch + HeavyBall extras for the 21 standalone submissions:
 CARTRIDGE_NATIVE=1 pip install -e ".[submissions]"
 
 # 3. Run PrismBO-tuned standalone submissions on any of the 8 bundled schedules:

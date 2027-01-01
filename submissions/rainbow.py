@@ -1,4 +1,4 @@
-"""Standalone boundary-free visual Distributional Rainbow-Lite (C51 + Dueling + Double + N-Step) submission."""
+"""Standalone boundary-free visual Distributional Rainbow-Lite (C51 + Dueling + Double + N-Step GPU ring)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import math
 import os
 from collections import deque
 from collections.abc import Iterable
+from typing import Any
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from cartridge.agent import Agent, EnvSpec
+from cartridge.cuda_env import render_fifo_pairs_gpu
 
 SEARCH_SPACE: list[dict[str, object]] = [
     {"name": "lr", "low": 5e-5, "high": 8e-4, "log": True, "role": "lr"},
@@ -30,15 +32,21 @@ def _ortho(layer: nn.Module, gain: float) -> nn.Module:
     return layer
 
 
-def _make_opt(params: Iterable[nn.Parameter], opt: str, lr: float, weight_decay: float) -> torch.optim.Optimizer:
+def _make_opt(
+    params: Iterable[nn.Parameter],
+    opt: str,
+    lr: float,
+    weight_decay: float,
+    device: torch.device,
+) -> torch.optim.Optimizer:
     plist = list(params)
     key = opt.strip().lower()
+    is_cuda = device.type == "cuda"
     if key == "adamw":
-        return torch.optim.AdamW(plist, lr=lr, weight_decay=weight_decay, eps=1e-5)
+        return torch.optim.AdamW(plist, lr=lr, weight_decay=weight_decay, eps=1e-5, fused=is_cuda)
     if key == "sgdm":
-        return torch.optim.SGD(plist, lr=lr, momentum=0.9, weight_decay=weight_decay)
+        return torch.optim.SGD(plist, lr=lr, momentum=0.9, weight_decay=weight_decay, fused=is_cuda)
     if key.startswith("hb:"):
-        os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
         import heavyball
 
         cls_name = opt.split(":", 1)[1]
@@ -50,6 +58,10 @@ def _make_opt(params: Iterable[nn.Parameter], opt: str, lr: float, weight_decay:
             cls = matches[0]
         return cls(plist, lr=lr, weight_decay=weight_decay)
     raise ValueError(f"Unknown opt={opt!r}; expected adamw|sgdm|hb:<Name>")
+
+
+def _dlpack_obs(obs_gpu: Any) -> torch.Tensor:
+    return torch.from_dlpack(obs_gpu).permute(0, 3, 1, 2)
 
 
 class _DistributionalDuelingCNN(nn.Module):
@@ -82,7 +94,7 @@ class _DistributionalDuelingCNN(nn.Module):
 
 
 class _NStepFIFOBuffer:
-    """Compact lazily-growing uint8 circular FIFO buffer storing n-step returns and discount powers."""
+    """Compact lazily-growing uint8 circular FIFO buffer storing n-step returns (CPU fallback)."""
 
     def __init__(self, capacity: int, obs_shape: tuple[int, int, int]) -> None:
         self.max_cap = max(256, int(capacity))
@@ -117,26 +129,11 @@ class _NStepFIFOBuffer:
         n_rew[: self.size] = self.rew[: self.size]
         n_done[: self.size] = self.done[: self.size]
         n_disc[: self.size] = self.disc[: self.size]
-        self.obs, self.next_obs, self.act, self.rew, self.done, self.disc = (
-            n_obs,
-            n_nobs,
-            n_act,
-            n_rew,
-            n_done,
-            n_disc,
-        )
+        self.obs, self.next_obs, self.act, self.rew, self.done, self.disc = n_obs, n_nobs, n_act, n_rew, n_done, n_disc
         self.cap = new_cap
         self.ptr = self.size
 
-    def add_batch(
-        self,
-        obs: np.ndarray,
-        act: np.ndarray,
-        rew: np.ndarray,
-        done: np.ndarray,
-        next_obs: np.ndarray,
-        disc: np.ndarray,
-    ) -> None:
+    def add_batch(self, obs: np.ndarray, act: np.ndarray, rew: np.ndarray, done: np.ndarray, next_obs: np.ndarray, disc: np.ndarray) -> None:
         n = int(obs.shape[0])
         if self.size + n > self.cap and self.cap < self.max_cap:
             self._grow(self.size + n)
@@ -188,8 +185,116 @@ class _NStepFIFOBuffer:
         )
 
 
+class _GPUNStepStateFIFOBuffer:
+    """158x-compressed GPU 1-state n-step circular FIFO ring with exact early-termination step offsets."""
+
+    def __init__(self, capacity: int, num_envs: int, frame_stack: int, n_step: int, gamma: float, state_nbytes: int, device: torch.device) -> None:
+        self.n_envs = int(num_envs)
+        self.fs = int(frame_stack)
+        self.n_step = max(1, int(n_step))
+        self.gamma = float(gamma)
+        self.device = device
+        self.t_cap = max(self.fs + self.n_step + 4, (int(capacity) + self.n_envs - 1) // self.n_envs + self.fs + self.n_step + 2)
+        self.max_valid_ticks = self.t_cap - (self.fs + self.n_step + 2)
+
+        self.ring_states = torch.empty((self.t_cap, self.n_envs, int(state_nbytes)), dtype=torch.uint8, device=device)
+        self.ring_resets = torch.ones((self.t_cap, self.n_envs), dtype=torch.uint8, device=device)
+        self.ring_act = torch.zeros((self.t_cap, self.n_envs), dtype=torch.long, device=device)
+        self.ring_rew = torch.zeros((self.t_cap, self.n_envs), dtype=torch.float32, device=device)
+        self.ring_done = torch.zeros((self.t_cap, self.n_envs), dtype=torch.float32, device=device)
+        self.ring_disc = torch.full((self.t_cap, self.n_envs), self.gamma, dtype=torch.float32, device=device)
+        self.ring_adv = torch.ones((self.t_cap, self.n_envs), dtype=torch.int32, device=device)
+        self._ones_u8 = torch.ones(self.n_envs, dtype=torch.uint8, device=device)
+        self._pending: deque[tuple[int, torch.Tensor, torch.Tensor]] = deque()
+        self.w_cur = 0
+        self.w_prev = -1
+        self.newest_valid_t = 0
+        self.valid_ticks = 0
+        self.size = 0
+
+    def finish_prev(
+        self,
+        states_t: torch.Tensor,
+        rew_t: torch.Tensor,
+        done_t: torch.Tensor,
+        dones_code_t: torch.Tensor,
+        *,
+        has_prev: bool,
+    ) -> None:
+        self.ring_states[self.w_cur].copy_(states_t)
+        self.ring_resets[self.w_cur].copy_((dones_code_t >= 2).to(torch.uint8) if has_prev else self._ones_u8)
+
+        if has_prev:
+            self._pending.append((self.w_prev, rew_t.clone(), done_t.clone()))
+            if len(self._pending) >= self.n_step:
+                t0, r0, d0 = self._pending.popleft()
+                cum_r = r0
+                cum_d = d0
+                disc = torch.full_like(r0, self.gamma)
+                adv = torch.ones(self.n_envs, dtype=torch.int32, device=self.device)
+                alive = cum_d < 0.5
+                g = self.gamma
+                step_k = 1
+                for _, rk, dk in self._pending:
+                    step_k += 1
+                    cum_r = torch.where(alive, cum_r + g * rk, cum_r)
+                    cum_d = torch.where(alive, torch.maximum(cum_d, dk), cum_d)
+                    g *= self.gamma
+                    disc = torch.where(alive, torch.full_like(disc, g), disc)
+                    adv = torch.where(alive, torch.full_like(adv, step_k), adv)
+                    alive = cum_d < 0.5
+                self.ring_rew[t0].copy_(cum_r)
+                self.ring_done[t0].copy_(cum_d)
+                self.ring_disc[t0].copy_(disc)
+                self.ring_adv[t0].copy_(adv)
+                self.newest_valid_t = t0
+                self.valid_ticks = min(self.max_valid_ticks, self.valid_ticks + 1)
+                self.size = self.valid_ticks * self.n_envs
+
+    def record_step(self, acts_t: torch.Tensor) -> None:
+        self.ring_act[self.w_cur].copy_(acts_t)
+        self.w_prev = self.w_cur
+        self.w_cur = (self.w_cur + 1) % self.t_cap
+
+    def sample_render(
+        self,
+        batch_size: int,
+        out_obs_buf: torch.Tensor,
+        out_next_buf: torch.Tensor,
+        *,
+        obs_format: str,
+        stream: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        off = torch.randint(0, self.valid_ticks, (batch_size,), device=self.device)
+        t_idx = ((self.newest_valid_t - off) % self.t_cap).contiguous()
+        e_idx = torch.randint(0, self.n_envs, (batch_size,), device=self.device)
+        adv_b = self.ring_adv[t_idx, e_idx].contiguous()
+        render_fifo_pairs_gpu(
+            self.ring_states,
+            self.ring_resets,
+            t_idx,
+            e_idx,
+            out_obs_buf,
+            out_next_buf,
+            steps_ahead_gpu=adv_b,
+            frame_stack=self.fs,
+            obs_format=obs_format,
+            stream=stream,
+        )
+        return (
+            out_obs_buf.permute(0, 3, 1, 2),
+            self.ring_act[t_idx, e_idx],
+            self.ring_rew[t_idx, e_idx],
+            self.ring_done[t_idx, e_idx],
+            out_next_buf.permute(0, 3, 1, 2),
+            self.ring_disc[t_idx, e_idx],
+        )
+
+
 class RainbowSubmission(Agent):
     """Standalone visual Distributional C51 + Dueling + Double + N-Step value-based RL submission."""
+
+    cost_weight: float = 3.0
 
     def __init__(
         self,
@@ -218,7 +323,14 @@ class RainbowSubmission(Agent):
     ) -> None:
         self.spec = spec
         self.device = torch.device(spec.device)
-        if self.device.type == "cpu":
+        self._is_cuda = self.device.type == "cuda"
+        self._use_bf16 = self._is_cuda and torch.cuda.is_bf16_supported()
+        self._amp_dtype = torch.bfloat16 if self._use_bf16 else torch.float32
+        self.preferred_obs_format = "nhwc_bf16" if self._use_bf16 else "nhwc_f32"
+        if self._is_cuda:
+            torch.backends.cudnn.benchmark = True
+            torch.set_float32_matmul_precision("high")
+        else:
             torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
         torch.manual_seed(spec.seed)
         self._rng = np.random.default_rng(spec.seed)
@@ -231,6 +343,7 @@ class RainbowSubmission(Agent):
         self.delta_z = (self.v_max - self.v_min) / float(self.n_atoms - 1)
         self.support = torch.linspace(self.v_min, self.v_max, self.n_atoms, device=self.device)
 
+        self.buffer_cap = int(buffer_size)
         self.batch_size = max(16, int(batch_size))
         self.learning_starts = max(self.batch_size, int(learning_starts))
         self.train_freq = max(1, int(train_freq))
@@ -243,35 +356,64 @@ class RainbowSubmission(Agent):
         self.max_grad_norm = float(max_grad_norm)
 
         c_in = int(spec.obs_shape[0])
-        self.q_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(self.device)
-        self.target_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(self.device)
+        self.q_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(
+            device=self.device, memory_format=torch.channels_last
+        )
+        self.target_net = _DistributionalDuelingCNN(c_in, spec.num_actions, int(hidden_size), self.n_atoms).to(
+            device=self.device, memory_format=torch.channels_last
+        )
         self.target_net.load_state_dict(self.q_net.state_dict())
-        self.optimizer = _make_opt(self.q_net.parameters(), opt, float(lr), float(weight_decay))
-        self.buf = _NStepFIFOBuffer(buffer_size, spec.obs_shape)
+        self._q_params = list(self.q_net.parameters())
+        self._t_params = list(self.target_net.parameters())
+        self._is_hb = opt.strip().lower().startswith("hb:")
+        self.optimizer = _make_opt(self._q_params, opt, float(lr), float(weight_decay), self.device)
+        self._fwd_bwd_fn: Any = self._fwd_bwd_step
+        self._train_fn: Any = self._full_step
+        if self._is_cuda:
+            if self._is_hb:
+                self._fwd_bwd_fn = torch.compile(self._fwd_bwd_step, mode="default")
+            else:
+                self._train_fn = torch.compile(self._full_step, mode="default")
+        self.buf: _NStepFIFOBuffer | None = None
+        self._gpu_buf: _GPUNStepStateFIFOBuffer | None = None
+        self._gpu_obs_b: torch.Tensor | None = None
+        self._gpu_nobs_b: torch.Tensor | None = None
 
         self._n_queue: deque[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = deque()
         self._prev_obs: np.ndarray | None = None
         self._prev_act: np.ndarray | None = None
+        self._has_prev_gpu = False
         self._env_steps = 0
         self._ticks = 0
         self.updates = 0
-        self.last_q_mean = 0.0
+        self._last_q_mean_t: torch.Tensor | None = None
 
     def _to_float(self, obs_u8: torch.Tensor) -> torch.Tensor:
-        return obs_u8.to(dtype=torch.float32).mul_(1.0 / 255.0)
+        return (
+            obs_u8.to(device=self.device, dtype=self._amp_dtype, memory_format=torch.channels_last, non_blocking=self._is_cuda)
+            .mul_(1.0 / 255.0)
+        )
 
-    def _q_values(self, net: _DistributionalDuelingCNN, obs_f: torch.Tensor) -> torch.Tensor:
-        probs = F.softmax(net(obs_f), dim=-1)
+    def _q_values(self, fwd: Any, obs_f: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            logits = fwd(obs_f).float()
+        probs = F.softmax(logits, dim=-1)
         return (probs * self.support.view(1, 1, -1)).sum(dim=-1)
 
     def _epsilon(self) -> float:
         frac = min(1.0, self._env_steps / float(self.eps_decay_steps))
         return self.eps_start + frac * (self.eps_end - self.eps_start)
 
+    def _ensure_cpu_bufs(self) -> _NStepFIFOBuffer:
+        if self.buf is None:
+            self.buf = _NStepFIFOBuffer(self.buffer_cap, self.spec.obs_shape)
+        return self.buf
+
     def _push_nstep(self, obs: np.ndarray, act: np.ndarray, rew: np.ndarray, done: np.ndarray, next_obs: np.ndarray) -> None:
+        buf = self._ensure_cpu_bufs()
         if self.n_step == 1:
             disc = np.full(obs.shape[0], self.gamma, dtype=np.float32)
-            self.buf.add_batch(obs, act, rew, done, next_obs, disc)
+            buf.add_batch(obs, act, rew, done, next_obs, disc)
             return
         self._n_queue.append((obs, act, rew, done, next_obs))
         if len(self._n_queue) < self.n_step:
@@ -292,24 +434,31 @@ class RainbowSubmission(Agent):
             g *= self.gamma
             disc[alive] = g
             alive = cum_d < 0.5
-        self.buf.add_batch(o0, a0, cum_r, cum_d, final_no, disc)
+        buf.add_batch(o0, a0, cum_r, cum_d, final_no, disc)
 
-    def _train_step(self) -> None:
-        obs_u8, act, rew, done, next_u8, disc = self.buf.sample(self.batch_size, self._rng, self.device)
-        obs_f = self._to_float(obs_u8)
-        next_f = self._to_float(next_u8)
-        B = int(obs_u8.shape[0])
-
-        logits = self.q_net(obs_f)
+    def _fwd_bwd_step(
+        self,
+        obs_f: torch.Tensor,
+        act: torch.Tensor,
+        rew: torch.Tensor,
+        done: torch.Tensor,
+        next_f: torch.Tensor,
+        disc: torch.Tensor,
+    ) -> torch.Tensor:
+        B = int(obs_f.shape[0])
+        with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            logits = self.q_net(obs_f).float()
         log_probs = F.log_softmax(logits, dim=-1)
         act_idx = act.view(B, 1, 1).expand(B, 1, self.n_atoms)
         chosen_logp = log_probs.gather(1, act_idx).squeeze(1)
 
         with torch.no_grad():
             next_q = self._q_values(self.q_net, next_f)
-            self.last_q_mean = float(next_q.max(dim=-1).values.mean().item())
+            q_mean = next_q.max(dim=-1).values.mean().detach()
             next_act = next_q.argmax(dim=-1)
-            t_probs = F.softmax(self.target_net(next_f), dim=-1)
+            with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+                t_logits = self.target_net(next_f).float()
+            t_probs = F.softmax(t_logits, dim=-1)
             next_dist = t_probs.gather(1, next_act.view(B, 1, 1).expand(B, 1, self.n_atoms)).squeeze(1)
 
             tz = rew.unsqueeze(1) + (1.0 - done).unsqueeze(1) * disc.unsqueeze(1) * self.support.unsqueeze(0)
@@ -317,7 +466,6 @@ class RainbowSubmission(Agent):
             b = (tz - self.v_min) / self.delta_z
             lo = b.floor().long()
             hi = b.ceil().long()
-            # Handle exact grid hits where lo == hi without losing probability mass.
             lo = torch.where((hi > 0) & (lo == hi), lo - 1, lo)
             hi = torch.where((lo < self.n_atoms - 1) & (lo == hi), hi + 1, hi)
 
@@ -327,24 +475,51 @@ class RainbowSubmission(Agent):
             proj.view(-1).index_add_(0, (hi + offset).view(-1), (next_dist * (b - lo.float())).view(-1))
 
         loss = -(proj * chosen_logp).sum(dim=-1).mean()
-        self.optimizer.zero_grad()
+        self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        nn.utils.clip_grad_norm_(self.q_net.parameters(), self.max_grad_norm)
-        self.optimizer.step()
+        nn.utils.clip_grad_norm_(self._q_params, self.max_grad_norm)
+        return q_mean
 
+    def _full_step(
+        self,
+        obs_f: torch.Tensor,
+        act: torch.Tensor,
+        rew: torch.Tensor,
+        done: torch.Tensor,
+        next_f: torch.Tensor,
+        disc: torch.Tensor,
+    ) -> torch.Tensor:
+        q_mean = self._fwd_bwd_step(obs_f, act, rew, done, next_f, disc)
+        self.optimizer.step()
         with torch.no_grad():
-            for tp, p in zip(self.target_net.parameters(), self.q_net.parameters()):
-                tp.data.mul_(1.0 - self.tau).add_(p.data, alpha=self.tau)
+            torch._foreach_lerp_(self._t_params, self._q_params, self.tau)
+        return q_mean
+
+    def _train_on_batch(
+        self,
+        obs_f: torch.Tensor,
+        act: torch.Tensor,
+        rew: torch.Tensor,
+        done: torch.Tensor,
+        next_f: torch.Tensor,
+        disc: torch.Tensor,
+    ) -> None:
+        if self._is_hb:
+            q_mean = self._fwd_bwd_fn(obs_f, act, rew, done, next_f, disc)
+            self.optimizer.step()
+            with torch.no_grad():
+                torch._foreach_lerp_(self._t_params, self._q_params, self.tau)
+        else:
+            q_mean = self._train_fn(obs_f, act, rew, done, next_f, disc)
+        self._last_q_mean_t = q_mean
         self.updates += 1
 
-    def act(
-        self,
-        obs: np.ndarray,
-        rewards: np.ndarray,
-        dones: np.ndarray,
-        *,
-        eval_mode: bool = False,
-    ) -> np.ndarray:
+    def _train_step(self) -> None:
+        assert self.buf is not None
+        obs_u8, act, rew, done, next_u8, disc = self.buf.sample(self.batch_size, self._rng, self.device)
+        self._train_on_batch(self._to_float(obs_u8), act, rew, done, self._to_float(next_u8), disc)
+
+    def act(self, obs: np.ndarray, rewards: np.ndarray, dones: np.ndarray, *, eval_mode: bool = False) -> np.ndarray:
         n = int(obs.shape[0])
         if eval_mode:
             with torch.no_grad():
@@ -355,13 +530,14 @@ class RainbowSubmission(Agent):
                 greedy[rand_mask] = self._rng.integers(0, self.spec.num_actions, size=int(rand_mask.sum()), dtype=np.int32)
             return greedy
 
+        buf = self._ensure_cpu_bufs()
         if self._prev_obs is not None and self._prev_act is not None:
             r_sym = (np.sign(rewards) * np.log1p(np.abs(rewards))).astype(np.float32)
             d_bin = (dones > 0).astype(np.float32)
             self._push_nstep(self._prev_obs, self._prev_act, r_sym, d_bin, obs.copy())
             self._env_steps += n
             self._ticks += 1
-            if self.buf.size >= self.learning_starts and self._ticks % self.train_freq == 0:
+            if buf.size >= self.learning_starts and self._ticks % self.train_freq == 0:
                 for _ in range(self.grad_steps):
                     self._train_step()
 
@@ -372,26 +548,97 @@ class RainbowSubmission(Agent):
         rand_mask = self._rng.random(n) < eps
         if np.any(rand_mask):
             acts[rand_mask] = self._rng.integers(0, self.spec.num_actions, size=int(rand_mask.sum()), dtype=np.int32)
-
         self._prev_obs = obs.copy()
         self._prev_act = acts.copy()
         return acts
 
-    def diagnostics(self, sample_obs: np.ndarray | None = None) -> dict[str, float]:
+    def act_gpu(
+        self,
+        obs_gpu: Any,
+        states_gpu: Any,
+        rewards_gpu: Any,
+        dones_gpu: Any,
+        *,
+        eval_mode: bool = False,
+        stream: int = 0,
+    ) -> torch.Tensor:
+        obs_t = _dlpack_obs(obs_gpu)
+        n = int(obs_t.shape[0])
+        if eval_mode:
+            with torch.no_grad():
+                greedy = self._q_values(self.q_net, obs_t).argmax(dim=-1).to(torch.int32)
+            if self.eval_eps > 0.0:
+                rmask = torch.rand(n, device=self.device) < self.eval_eps
+                rands = torch.randint(0, self.spec.num_actions, (n,), dtype=torch.int32, device=self.device)
+                greedy = torch.where(rmask, rands, greedy)
+            return greedy
+
+        states_t = torch.from_dlpack(states_gpu)
+        rewards_t = torch.from_dlpack(rewards_gpu)
+        dones_t = torch.from_dlpack(dones_gpu)
+        if self._gpu_buf is None:
+            c_in, h_px, w_px = (int(v) for v in self.spec.obs_shape)
+            self._gpu_buf = _GPUNStepStateFIFOBuffer(
+                self.buffer_cap, self.spec.num_envs, self.spec.frame_stack, self.n_step, self.gamma, int(states_t.shape[1]), self.device
+            )
+            self._gpu_obs_b = torch.empty((self.batch_size, h_px, w_px, c_in), dtype=self._amp_dtype, device=self.device)
+            self._gpu_nobs_b = torch.empty((self.batch_size, h_px, w_px, c_in), dtype=self._amp_dtype, device=self.device)
+
+        r_sym = torch.sign(rewards_t) * torch.log1p(rewards_t.abs())
+        d_bin = (dones_t > 0).float()
+        self._gpu_buf.finish_prev(states_t, r_sym, d_bin, dones_t, has_prev=self._has_prev_gpu)
+        if self._has_prev_gpu:
+            self._env_steps += n
+            self._ticks += 1
+            if self._gpu_buf.size >= self.learning_starts and self._ticks % self.train_freq == 0:
+                assert self._gpu_obs_b is not None and self._gpu_nobs_b is not None
+                for _ in range(self.grad_steps):
+                    o_f, a_b, r_b, d_b, no_f, dc_b = self._gpu_buf.sample_render(
+                        self.batch_size, self._gpu_obs_b, self._gpu_nobs_b, obs_format=self.preferred_obs_format, stream=stream
+                    )
+                    self._train_on_batch(o_f, a_b, r_b, d_b, no_f, dc_b)
+
+        eps = self._epsilon()
+        with torch.no_grad():
+            acts = self._q_values(self.q_net, obs_t).argmax(dim=-1)
+        if eps > 0.0:
+            rmask = torch.rand(n, device=self.device) < eps
+            rands = torch.randint(0, self.spec.num_actions, (n,), dtype=torch.long, device=self.device)
+            acts = torch.where(rmask, rands, acts)
+        self._gpu_buf.record_step(acts)
+        self._has_prev_gpu = True
+        return acts.to(torch.int32)
+
+    def diagnostics(self, sample_obs: Any | None = None) -> dict[str, float]:
+        bsize = float(self._gpu_buf.size) if self._gpu_buf is not None else (float(self.buf.size) if self.buf is not None else 0.0)
         out: dict[str, float] = {
             "updates": float(self.updates),
-            "q_mean": self.last_q_mean,
-            "buffer_size": float(self.buf.size),
+            "q_mean": float(self._last_q_mean_t.item()) if self._last_q_mean_t is not None else 0.0,
+            "buffer_size": bsize,
         }
-        if sample_obs is not None and len(sample_obs) >= 2:
-            with torch.no_grad():
-                h = self.q_net.features(self._to_float(torch.as_tensor(sample_obs, dtype=torch.uint8, device=self.device)))
-                mean_act = h.abs().mean(dim=0)
-                out["dormant_frac"] = float((mean_act <= 0.025 * (mean_act.mean() + 1e-8)).float().mean().item())
-                hc = h - h.mean(dim=0, keepdim=True)
-                sv = torch.linalg.svdvals(hc)
-                p = (sv.pow(2) + 1e-12) / (sv.pow(2).sum() + 1e-12)
-                out["feature_rank"] = float(torch.exp(-(p * p.log()).sum()).item())
+        if sample_obs is None:
+            return out
+        if isinstance(sample_obs, np.ndarray):
+            if sample_obs.ndim != 4 or int(sample_obs.shape[0]) < 2:
+                return out
+            arr = sample_obs[: min(64, int(sample_obs.shape[0]))]
+            x = self._to_float(torch.as_tensor(arr, dtype=torch.uint8, device=self.device))
+        else:
+            t = sample_obs if isinstance(sample_obs, torch.Tensor) else torch.from_dlpack(sample_obs)
+            if t.ndim != 4 or int(t.shape[0]) < 2:
+                return out
+            t = t[: min(64, int(t.shape[0]))]
+            if int(t.shape[1]) != int(self.spec.obs_shape[0]):
+                t = t.permute(0, 3, 1, 2)
+            x = self._to_float(t) if t.dtype == torch.uint8 else t.to(device=self.device, dtype=self._amp_dtype, memory_format=torch.channels_last)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_bf16):
+            h = self.q_net.features(x).float()
+        mean_act = h.abs().mean(dim=0)
+        out["dormant_frac"] = float((mean_act <= 0.025 * (mean_act.mean() + 1e-8)).float().mean().item())
+        hc = h - h.mean(dim=0, keepdim=True)
+        sv = torch.linalg.svdvals(hc)
+        p = (sv.pow(2) + 1e-12) / (sv.pow(2).sum() + 1e-12)
+        out["feature_rank"] = float(torch.exp(-(p * p.log()).sum()).item())
         return out
 
     def save(self, path: str) -> None:

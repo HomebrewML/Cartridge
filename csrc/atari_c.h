@@ -2,9 +2,22 @@
 #define ATARI_C_H
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __CUDACC__
+#define ATARI_HD __host__ __device__
+#define ATARI_DEV __device__
+#define ATARI_CONST __device__ __constant__ static const
+#define ATARI_LOCAL_CONST const
+#else
+#define ATARI_HD
+#define ATARI_DEV
+#define ATARI_CONST static const
+#define ATARI_LOCAL_CONST static const
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,10 +72,11 @@ enum ObsMode {
     OBS_PARTIAL = 1
 };
 
-/* Action set modes */
-enum ActionSetMode {
-    ACTION_SET_MINIMAL = 0,
-    ACTION_SET_FULL = 1
+/* Observation render modes */
+enum RenderMode {
+    RENDER_RGB_STACK = 0,
+    RENDER_RGB_SINGLE = 1,
+    RENDER_STATE_ONLY = 2
 };
 
 /* 17 canonical procedural arcade games in alphabetical order */
@@ -89,21 +103,21 @@ enum GameId {
 /* -------------------------------------------------------------------------
  * Fast deterministic per-env PRNG (splitmix64 / xorshift64*)
  * ------------------------------------------------------------------------- */
-static inline uint64_t splitmix64(uint64_t x) {
+ATARI_HD static inline uint64_t splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
 }
 
-static inline uint64_t seed_hash3(uint64_t base, uint64_t a, uint64_t b) {
+ATARI_HD static inline uint64_t seed_hash3(uint64_t base, uint64_t a, uint64_t b) {
     uint64_t h = splitmix64(base + 0x243F6A8885A308D3ULL);
     h = splitmix64(h ^ (a * 0x9E3779B97F4A7C15ULL));
     h = splitmix64(h ^ (b * 0xD1B54A32D192ED03ULL));
     return h ? h : 0xA5A5A5A5A5A5A5A5ULL;
 }
 
-static inline uint64_t rng_next_u64(uint64_t* state) {
+ATARI_HD static inline uint64_t rng_next_u64(uint64_t* state) {
     uint64_t x = *state;
     x ^= x >> 12;
     x ^= x << 25;
@@ -112,25 +126,25 @@ static inline uint64_t rng_next_u64(uint64_t* state) {
     return x * 0x2545F4914F6CDD1DULL;
 }
 
-static inline float rng_uniform(uint64_t* state) {
-    return (float)((rng_next_u64(state) >> 40) * (1.0 / 16777216.0));
+ATARI_HD static inline float rng_uniform(uint64_t* state) {
+    return (float)((rng_next_u64(state) >> 40) * (1.0f / 16777216.0f));
 }
 
-static inline int rng_int(uint64_t* state, int bound) {
+ATARI_HD static inline int rng_int(uint64_t* state, int bound) {
     if (bound <= 1) return 0;
     return (int)(rng_next_u64(state) % (uint64_t)bound);
 }
 
-static inline float clampf(float x, float lo, float hi) {
+ATARI_HD static inline float clampf(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
-static inline int clampi(int x, int lo, int hi) {
+ATARI_HD static inline int clampi(int x, int lo, int hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
 /* Action decoding helpers for ALE 18-action space */
-static inline int ale_dx(int a) {
+ATARI_HD static inline int ale_dx(int a) {
     switch (a) {
         case ALE_RIGHT:
         case ALE_UPRIGHT:
@@ -151,7 +165,7 @@ static inline int ale_dx(int a) {
     }
 }
 
-static inline int ale_dy(int a) {
+ATARI_HD static inline int ale_dy(int a) {
     switch (a) {
         case ALE_UP:
         case ALE_UPRIGHT:
@@ -172,7 +186,7 @@ static inline int ale_dy(int a) {
     }
 }
 
-static inline int ale_fire(int a) {
+ATARI_HD static inline int ale_fire(int a) {
     switch (a) {
         case ALE_FIRE:
         case ALE_UPFIRE:
@@ -188,17 +202,6 @@ static inline int ale_fire(int a) {
             return 0;
     }
 }
-
-/* -------------------------------------------------------------------------
- * Game metadata table
- * ------------------------------------------------------------------------- */
-typedef struct GameInfo {
-    const char* name;
-    int num_minimal_actions;
-    int minimal_actions[12];
-    int default_lives;
-    const char* description;
-} GameInfo;
 
 /* -------------------------------------------------------------------------
  * Per-game flat POD state structs
@@ -545,7 +548,6 @@ typedef struct AtariEnvState {
     int32_t frameskip;
     int32_t obs_mode;
     int32_t reward_mode;
-    int32_t action_set_mode;
     int32_t seed_pool_size;
     int32_t variant_id;
     float speed_scale;
@@ -581,18 +583,27 @@ typedef struct AtariEnvState {
     } g;
 } AtariEnvState;
 
+ATARI_HD static inline float resolve_effective_speed(int variant_id, float speed_scale) {
+    if (speed_scale > 0.0f && fabsf(speed_scale - 1.0f) > 1e-6f) {
+        return clampf(speed_scale, 0.25f, 4.0f);
+    }
+    return (variant_id == 1) ? 1.25f : 1.0f;
+}
+
+ATARI_HD static inline float eff_speed(const AtariEnvState* s) {
+    return resolve_effective_speed(s->variant_id, s->speed_scale);
+}
+
 /* Vectorized engine handle */
 typedef struct VecAtariC {
     int32_t num_envs;
-    int32_t group_size;
     int32_t num_threads;
     int32_t game_id;
-    int32_t num_actions;
     int32_t frameskip;
     int32_t frame_stack;
+    int32_t render_mode;
     int32_t obs_mode;
     int32_t reward_mode;
-    int32_t action_set_mode;
     int32_t seed_pool_size;
     int32_t variant_id;
     float speed_scale;
@@ -611,17 +622,22 @@ typedef struct VecAtariC {
     float* ep_scores;       /* (num_envs,) */
     int32_t* ep_lengths;    /* (num_envs,) */
     int32_t* ep_nums;       /* (num_envs,) */
+    /* C-side episode-return log (symmetric with CudaVecAtari, zero per-tick Python scan) */
+    float* ep_log_scores;
+    int32_t* ep_log_envs;
+    int32_t ep_log_count;
+    int32_t ep_log_cap;
 } VecAtariC;
-
-extern const GameInfo GAME_INFOS[NUM_GAMES];
 
 int atari_c_num_games(void);
 int atari_c_rgb_height(void);
 int atari_c_rgb_width(void);
 size_t atari_c_state_nbytes(void);
+size_t atari_c_state_game_id_offset(void);
 
 void atari_c_vec_reset(VecAtariC* vec, uint64_t seed);
 void atari_c_vec_step(VecAtariC* vec);
+void atari_c_vec_step_masked(VecAtariC* vec, const uint8_t* active_mask);
 void atari_c_vec_switch_game(VecAtariC* vec, int new_game_id, uint64_t seed);
 void atari_c_vec_configure(
     VecAtariC* vec,
@@ -630,11 +646,41 @@ void atari_c_vec_configure(
     float sticky_prob,
     int variant_id,
     float speed_scale,
-    int seed_pool_size
+    int seed_pool_size,
+    int frameskip,
+    int max_episode_steps,
+    int max_steps_without_reward
+);
+void atari_c_vec_configure_envs(
+    VecAtariC* vec,
+    const int32_t* game_ids,
+    const int32_t* obs_modes,
+    const int32_t* reward_modes,
+    const float* sticky_probs,
+    const int32_t* variant_ids,
+    const float* speed_scales,
+    const int32_t* seed_pool_sizes,
+    const uint64_t* seeds,
+    const int32_t* frameskips,
+    const int32_t* max_episode_steps,
+    const int32_t* max_steps_without_reward,
+    int local_n
 );
 void atari_c_vec_clone_states(const VecAtariC* vec, uint8_t* out_bytes);
 void atari_c_vec_restore_states(VecAtariC* vec, const uint8_t* in_bytes);
 void atari_c_render_rgb(const VecAtariC* vec, int idx, uint8_t* out_rgb);
+void atari_c_render_states_chw(const AtariEnvState* states, int count, uint8_t* out_chw, int num_threads);
+void atari_c_replay_states_chw(
+    const AtariEnvState* start_states,
+    const int32_t* actions,
+    const uint8_t* pre_pads,
+    int count,
+    int frame_stack,
+    int n_step,
+    uint8_t* out_obs_chw,
+    uint8_t* out_next_chw,
+    int num_threads
+);
 
 void atari_c_compute_gae(
     int T,
@@ -647,7 +693,8 @@ void atari_c_compute_gae(
     float gamma,
     float gae_lambda,
     float* out_adv,
-    float* out_ret
+    float* out_ret,
+    int num_threads
 );
 
 void atari_c_compute_vtrace(
@@ -661,7 +708,8 @@ void atari_c_compute_vtrace(
     float rho_bar,
     float c_bar,
     float* out_vs,
-    float* out_pg_adv
+    float* out_pg_adv,
+    int num_threads
 );
 
 #ifdef __cplusplus

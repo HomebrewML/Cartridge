@@ -2,8 +2,35 @@
 
 from __future__ import annotations
 
-from cartridge.agent import Agent, EnvSpec, LoadedSubmission, list_submissions, load_submission
-from cartridge.env import NUM_ACTIONS, AtariCEnv
+from cartridge.agent import (
+    Agent,
+    EnvSpec,
+    LoadedSubmission,
+    agent_supports_checkpoints,
+    agent_supports_gpu,
+    list_submissions,
+    load_hparams_json,
+    load_submission,
+)
+from cartridge.cuda_env import (
+    AtariCUDAEnv,
+    compute_gae_cuda,
+    compute_vtrace_cuda,
+    has_cuda_engine,
+    render_fifo_pairs_gpu,
+    render_fifo_single_gpu,
+    render_states_gpu,
+    replay_states_gpu,
+)
+from cartridge.env import (
+    NUM_ACTIONS,
+    STATE_GAME_ID_OFFSET,
+    AtariCEnv,
+    compute_gae_cpu,
+    compute_vtrace_cpu,
+    render_states_chw,
+    replay_states_chw,
+)
 from cartridge.games import GAME_BY_NAME, GAME_LIST, GAME_SPECS, GameSpec, normalize_score, resolve_game_id
 from cartridge.metrics import (
     EvalPoint,
@@ -40,8 +67,10 @@ __all__ = [
     "GAME_LIST",
     "GAME_SPECS",
     "NUM_ACTIONS",
+    "STATE_GAME_ID_OFFSET",
     "Agent",
     "AtariCEnv",
+    "AtariCUDAEnv",
     "EnvSpec",
     "EvalPoint",
     "GameSpec",
@@ -52,15 +81,23 @@ __all__ = [
     "RunTrace",
     "Schedule",
     "__version__",
+    "agent_supports_checkpoints",
+    "agent_supports_gpu",
     "bootstrap_iqm_ci",
+    "compute_gae_cpu",
+    "compute_gae_cuda",
+    "compute_vtrace_cpu",
+    "compute_vtrace_cuda",
     "format_canaries",
     "format_diagnostics",
     "format_suite_summary",
     "format_summary",
+    "has_cuda_engine",
     "hpo_objective",
     "iqm",
     "list_benchmarks",
     "list_submissions",
+    "load_hparams_json",
     "load_results",
     "load_submission",
     "load_suite",
@@ -71,7 +108,13 @@ __all__ = [
     "plot_diagnostics",
     "plot_suite_forest",
     "probability_of_improvement",
+    "render_fifo_pairs_gpu",
+    "render_fifo_single_gpu",
+    "render_states_chw",
+    "render_states_gpu",
     "render_table",
+    "replay_states_chw",
+    "replay_states_gpu",
     "resolve_game_id",
     "run_benchmark",
     "run_once",
