@@ -1,0 +1,201 @@
+name: Publish release
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build-sdist:
+    name: Build and verify sdist
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git fetch --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${GIT_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Verify project version and release tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import pathlib
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          version = pyproject["project"]["version"]
+          if not version:
+              raise SystemExit("Unable to read project.version from pyproject.toml")
+
+          init_ast = ast.parse(pathlib.Path("cartridge/__init__.py").read_text(encoding="utf-8"))
+          init_version = None
+          for node in init_ast.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          init_version = ast.literal_eval(node.value)
+          if init_version != version:
+              raise SystemExit(
+                  f"cartridge/__init__.py __version__ ({init_version!r}) != pyproject.toml version ({version!r})"
+              )
+
+          if os.environ.get("EVENT_NAME") == "release":
+              release_tag = os.environ.get("RELEASE_TAG", "")
+              tag = release_tag.removeprefix("refs/tags/").removeprefix("v")
+              if tag != version:
+                  raise SystemExit(
+                      f"Release tag {release_tag!r} does not match project version {version!r}"
+                  )
+
+          print(f"Verified version {version}")
+          PY
+
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build twine
+
+      - name: Build sdist
+        run: python -m build --sdist
+
+      - name: Verify sdist metadata, contents, and clean core install
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdists=(dist/cartridge_rl-*.tar.gz)
+          if [ "${#sdists[@]}" -ne 1 ]; then
+            echo "Expected exactly one sdist in dist/, found ${#sdists[@]}"
+            exit 1
+          fi
+          SDIST="${sdists[0]}"
+          twine check --strict "$SDIST"
+          TAR_LIST=$(tar -tzf "$SDIST")
+          for required in \
+            csrc/atari_c.h \
+            csrc/atari_core.h \
+            csrc/atari_c_engine.c \
+            csrc/atari_cuda.cu \
+            csrc/_atari_c.c \
+            csrc/games_part1.h \
+            csrc/games_part2.h \
+            csrc/render_rgb.h \
+            cartridge/benchmarks/atari_4g.json \
+            cartridge/benchmarks/atari_17g.json \
+            cartridge/benchmarks/breakout_pong.json \
+            cartridge/benchmarks/breakout_pong_loop.json \
+            cartridge/benchmarks/delayed_breakout.json \
+            cartridge/benchmarks/procedural_gen.json \
+            cartridge/benchmarks/reconfig_breakout.json \
+            cartridge/benchmarks/sticky_breakout.json
+          do
+            grep -Fq "$required" <<< "$TAR_LIST"
+          done
+          python -m venv /tmp/core_sdist_venv
+          /tmp/core_sdist_venv/bin/pip install --upgrade pip
+          /tmp/core_sdist_venv/bin/pip install "$SDIST"
+          (
+            cd /tmp
+            /tmp/core_sdist_venv/bin/cartridge doctor
+            /tmp/core_sdist_venv/bin/python -c "import sys; from cartridge import Schedule, list_benchmarks; assert 'torch' not in sys.modules; assert len(list_benchmarks()) == 8; assert len(Schedule.load('breakout_pong').phases) == 4; assert len(Schedule.load('atari_17g').phases) == 17"
+          )
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-wheels:
+    name: Build wheels (${{ matrix.os }})
+    needs: [build-sdist]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+          - macos-15-intel
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git fetch --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${GIT_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Build and test wheels
+        uses: pypa/cibuildwheel@v4.4.0
+
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    needs: [build-sdist, build-wheels]
+    if: github.event_name == 'release' && github.event.action == 'published'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/cartridge-rl
+    permissions:
+      id-token: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify distributions before publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          test "$(find dist -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -name '*.whl' | wc -l)" -ge 1
+          BAD_WHEELS=$(find dist -maxdepth 1 -name '*-linux_*.whl')
+          if [ -n "$BAD_WHEELS" ]; then
+            echo "Refusing to upload unrepaired linux_* wheel to PyPI:"
+            echo "$BAD_WHEELS"
+            exit 1
+          fi
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          print-hash: true

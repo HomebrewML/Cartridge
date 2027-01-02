@@ -22,6 +22,7 @@ from cartridge import (
     compute_gae_cuda,
     compute_vtrace_cpu,
     compute_vtrace_cuda,
+    cuda_device_total_memory_gb,
     has_cuda_engine,
     load_submission,
     render_fifo_pairs_gpu,
@@ -920,3 +921,165 @@ def test_multi_worker_gpu_run_benchmark(tmp_path: Path) -> None:
         assert tr.eval_points[-1].diagnostics.get("updates", 0.0) >= 1.0
         for ep in tr.eval_points:
             assert all(np.isfinite(v) for v in ep.scores.values())
+
+
+@pytest.mark.skipif(not has_cuda_engine(), reason="CUDA engine unavailable")
+def test_cuda_device_total_memory_gb() -> None:
+    tot = cuda_device_total_memory_gb(0)
+    assert tot > 1.0
+    expected = float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3)
+    assert tot == pytest.approx(expected, rel=1e-2)
+    assert cuda_device_total_memory_gb(-1) == 0.0
+    assert cuda_device_total_memory_gb(999) == 0.0
+
+
+@pytest.mark.skipif(not has_cuda_engine(), reason="CUDA engine unavailable")
+def test_cuda_recency_stratified_fifo_and_21_diagnostics(tmp_path: Path) -> None:
+    rb_loaded = load_submission("rainbow")
+    spec = EnvSpec(obs_shape=(12, 64, 64), num_actions=18, num_envs=8, total_steps=560, seed=11, device="cuda:0")
+    ag_uni = rb_loaded.cls(
+        spec,
+        buffer_size=512,
+        batch_size=32,
+        learning_starts=10_000,
+        n_step=2,
+        hidden_size=16,
+        replay_mode="fifo",
+        recent_frac=0.0,
+    )
+    ag_rec = rb_loaded.cls(
+        spec,
+        buffer_size=512,
+        batch_size=32,
+        learning_starts=10_000,
+        n_step=2,
+        hidden_size=16,
+        replay_mode="recency",
+        recent_frac=0.5,
+        recent_window=64,
+    )
+    with AtariCUDAEnv("breakout", num_envs=8, frame_stack=4, obs_format=ag_uni.preferred_obs_format, device="cuda:0", seed=7) as env:
+        for _ in range(70):
+            acts_u = ag_uni.act_gpu(env.observations_gpu, env.states_gpu, env.rewards_gpu, env.boundaries_gpu)
+            ag_rec.act_gpu(env.observations_gpu, env.states_gpu, env.rewards_gpu, env.boundaries_gpu)
+            env.step(acts_u)
+    assert ag_uni._gpu_buf is not None and ag_rec._gpu_buf is not None
+    c_in, h_px, w_px = (int(v) for v in spec.obs_shape)
+    obs_b = torch.empty((32, h_px, w_px, c_in), dtype=ag_uni._amp_dtype, device=ag_uni.device)
+    nobs_b = torch.empty((32, h_px, w_px, c_in), dtype=ag_uni._amp_dtype, device=ag_uni.device)
+    uni_ages: list[float] = []
+    rec_ages: list[float] = []
+    for _ in range(30):
+        ag_uni._gpu_buf.sample_render(
+            32,
+            obs_b,
+            nobs_b,
+            obs_format=ag_uni.preferred_obs_format,
+            stream=0,
+            recent_frac=ag_uni.recent_frac,
+            recent_window=ag_uni.recent_window,
+        )
+        assert ag_uni._gpu_buf.last_sample_age_t is not None
+        uni_ages.append(float(ag_uni._gpu_buf.last_sample_age_t.item()))
+        ag_rec._gpu_buf.sample_render(
+            32,
+            obs_b,
+            nobs_b,
+            obs_format=ag_rec.preferred_obs_format,
+            stream=0,
+            recent_frac=ag_rec.recent_frac,
+            recent_window=ag_rec.recent_window,
+        )
+        assert ag_rec._gpu_buf.last_sample_age_t is not None
+        rec_ages.append(float(ag_rec._gpu_buf.last_sample_age_t.item()))
+    assert float(np.mean(rec_ages)) < float(np.mean(uni_ages)) * 0.75
+
+    sched = Schedule.from_games(["breakout", "pong"], rounds=1, steps=128, eval_every=64, eval_episodes=2, num_envs=8)
+    expected_21 = {
+        "updates",
+        "buffer_size",
+        "buffer_fill_frac",
+        "effective_rr",
+        "q_mean",
+        "q_std",
+        "q_max",
+        "c51_loss",
+        "td_abs_err",
+        "action_agree",
+        "q_dist_entropy",
+        "q_target_gap",
+        "grad_norm",
+        "sample_age_steps",
+        "buf_active_game_frac",
+        "buf_game_entropy",
+        "buf_num_games",
+        "weight_norm",
+        "conv_dormant_frac",
+        "dormant_frac",
+        "feature_rank",
+    }
+    cfg = RunConfig(device="cuda:0")
+    for sub_name in ("rainbow", "rainbow_redo", "dqn", "sac", "sac_reset"):
+        hp: dict[str, object] = {
+            "replay_mode": "recency",
+            "recent_frac": 0.5,
+            "recent_window": 64,
+            "buffer_size": 512,
+            "batch_size": 32,
+            "learning_starts": 32,
+            "hidden_size": 32,
+            "grad_steps": 1,
+        }
+        if sub_name in ("rainbow", "rainbow_redo"):
+            hp["n_step"] = 2
+        if sub_name == "rainbow_redo":
+            hp["redo_interval"] = 2
+        if sub_name == "sac_reset":
+            hp["reset_interval"] = 2
+        tr = run_once(sub_name, sched, seed=3, hparams=hp, config=cfg, out_path=tmp_path / f"rec_{sub_name}.json")
+        diag = tr.eval_points[-1].diagnostics
+        assert diag["updates"] >= 1.0
+        assert np.isfinite(diag["sample_age_steps"]) and diag["sample_age_steps"] >= 0.0
+        assert diag["buffer_fill_frac"] > 0.0
+        if sub_name == "rainbow":
+            assert expected_21.issubset(diag.keys())
+            assert all(np.isfinite(diag[k]) for k in expected_21)
+            assert diag["buf_num_games"] >= 2.0
+            assert 0.0 < diag["buf_active_game_frac"] < 1.0
+            assert diag["buf_game_entropy"] > 0.0
+
+
+@pytest.mark.skipif(not has_cuda_engine(), reason="CUDA engine unavailable")
+def test_cuda_width_mult_and_preset_end_to_end(tmp_path: Path) -> None:
+    sched = Schedule.from_games(["breakout"], rounds=1, steps=96, eval_every=48, eval_episodes=2, num_envs=8)
+    cfg = RunConfig(device="cuda:0")
+    for sub_name in ("rainbow", "rainbow_clear", "sac", "sac_reset", "sac_clear", "dqn", "dqn_reservoir", "compute_dqn"):
+        hp: dict[str, object] = {
+            "width_mult": 2.0,
+            "hidden_size": 16,
+            "buffer_size": 256,
+            "batch_size": 16,
+            "learning_starts": 16,
+        }
+        if sub_name == "compute_dqn":
+            hp["decisions_per_update"] = 8
+        else:
+            hp["rr_level"] = 0
+        if "clear" in sub_name:
+            hp["reservoir_size"] = 256
+        if sub_name.startswith("rainbow"):
+            hp["n_step"] = 2
+        if sub_name == "sac_reset":
+            hp["reset_interval"] = 2
+        tr = run_once(sub_name, sched, seed=5, hparams=hp, config=cfg, out_path=tmp_path / f"wm_{sub_name}.json")
+        assert tr.eval_points[-1].diagnostics["updates"] >= 1.0
+        for ep in tr.eval_points:
+            assert all(np.isfinite(v) for v in ep.scores.values())
+
+    preset_spec = "submissions/tuned/presets/rainbow_recency.json:buffer_size=512,hidden_size=32,batch_size=32,learning_starts=32,rr_level=0"
+    tr_p = run_once(preset_spec, sched, seed=5, config=cfg, out_path=tmp_path / "preset_gpu.json")
+    assert tr_p.eval_points[-1].diagnostics["updates"] >= 1.0
+    assert tr_p.hparams["replay_mode"] == "recency"
+    assert tr_p.hparams["width_mult"] == 2.0
+    for ep in tr_p.eval_points:
+        assert all(np.isfinite(v) for v in ep.scores.values())

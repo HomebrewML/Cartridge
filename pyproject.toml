@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=77.0", "numpy>=1.26"]
+requires = ["setuptools>=77.0", "numpy>=2.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cartridge-rl"
-version = "1.0.0"
+version = "1.1.0"
 description = "Pure-C11 visual continual Atari RL evaluation harness — boundary-free streams, continuous evaluation, behavioral canaries, and standalone submissions"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 keywords = [
     "reinforcement-learning",
     "continual-learning",
@@ -74,3 +75,15 @@ ignore = ["E741"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+
+[tool.cibuildwheel]
+build = ["cp311-*", "cp312-*", "cp313-*"]
+skip = ["*-musllinux*", "*-manylinux_i686"]
+test-requires = ["pytest>=8.0"]
+test-sources = ["tests/test_c_engine.py", "tests/test_schedule_and_metrics.py"]
+test-environment = { MPLBACKEND = "Agg" }
+test-command = [
+    "cartridge doctor",
+    "python -c \"import sys; from cartridge import Schedule, list_benchmarks; assert 'torch' not in sys.modules; assert len(list_benchmarks()) == 8; assert len(Schedule.load('breakout_pong').phases) == 4; assert len(Schedule.load('atari_17g').phases) == 17\"",
+    "pytest -q tests/test_c_engine.py tests/test_schedule_and_metrics.py",
+]

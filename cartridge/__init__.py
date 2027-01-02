@@ -61,7 +61,7 @@ from cartridge.runner import RunConfig, run_benchmark, run_once
 from cartridge.schedule import Phase, Schedule, list_benchmarks
 from cartridge.visual import save_gallery_figure, save_rollout_gif, save_transfer_gif
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "GAME_BY_NAME",
